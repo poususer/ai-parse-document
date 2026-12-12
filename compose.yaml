@@ -1,0 +1,230 @@
+name: apd-wave2
+
+x-app-common: &app-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  environment: &app-env
+    APD_ENV: ${APD_ENV:-development}
+    APD_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dev}:${POSTGRES_PASSWORD:-Dev123456!}@postgres:5432/${POSTGRES_DB:-apd}
+    APD_MINIO_ENDPOINT: minio:9000
+    APD_MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-dev}
+    APD_MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-Dev123456!}
+    APD_MINIO_SECURE: "false"
+    APD_REDIS_URL: redis://redis:6379/0
+    APD_CELERY_BROKER_URL: redis://redis:6379/1
+    APD_CELERY_RESULT_BACKEND: redis://redis:6379/2
+    APD_JWT_SECRET: ${APD_JWT_SECRET:-local-dev-jwt-secret-change-me}
+    APD_HMAC_KEY: ${APD_HMAC_KEY:-local-dev-hmac-key-change-me}
+    APD_ENCRYPTION_KEY: ${APD_ENCRYPTION_KEY:-local-dev-enc-key-change-me}
+    APD_HEAVY_COMPUTE_CONCURRENCY: ${APD_HEAVY_COMPUTE_CONCURRENCY:-1}
+    APD_PARSER_PROXY_URL: http://parser-proxy:8101
+    APD_MODEL_GATEWAY_URL: http://model-gateway:8102
+    OMP_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+    MKL_NUM_THREADS: "1"
+    NUMEXPR_NUM_THREADS: "1"
+    TORCH_NUM_THREADS: "1"
+  depends_on:
+    postgres:
+      condition: service_healthy
+    minio:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  # 1. PostgreSQL + JSONB + pgvector
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-apd}
+      POSTGRES_USER: ${POSTGRES_USER:-dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-Dev123456!}
+    ports:
+      - "127.0.0.1:${APD_PG_PORT:-15432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    mem_limit: 1g
+    cpus: "1.0"
+    networks:
+      - apd_internal
+      - apd_host
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dev} -d ${POSTGRES_DB:-apd}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # 2. MinIO Intranet Object Store
+  minio:
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-dev}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-Dev123456!}
+    ports:
+      - "127.0.0.1:${APD_MINIO_PORT:-19000}:9000"
+      - "127.0.0.1:${APD_MINIO_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - minio_data:/data
+    mem_limit: 1g
+    cpus: "1.0"
+    networks:
+      - apd_internal
+      - apd_host
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # 3. Redis (Broker, Cache, PubSub, Rate Limit, Short-lived Masking)
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    ports:
+      - "127.0.0.1:${APD_REDIS_PORT:-16379}:6379"
+    volumes:
+      - redis_data:/data
+    mem_limit: 512m
+    cpus: "0.5"
+    networks:
+      - apd_internal
+      - apd_host
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # 4. API (FastAPI, SSE, Outbox & Cleanup Timers)
+  api:
+    <<: *app-common
+    command: uvicorn apd.runtime.api:app --host 0.0.0.0 --port 8100
+    ports:
+      - "127.0.0.1:${APD_API_PORT:-18100}:8100"
+    mem_limit: 1g
+    cpus: "1.0"
+    networks:
+      - apd_internal
+      - apd_host
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # 5. Online Worker (Celery single-slot, zero external egress)
+  worker-online:
+    <<: *app-common
+    command: >-
+      celery -A apd.runtime.worker_online:celery_app worker
+      --queues=online --concurrency=1 --prefetch-multiplier=1 --loglevel=INFO
+    mem_limit: 2g
+    cpus: "1.0"
+    networks:
+      - apd_internal
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A apd.runtime.worker_online:celery_app inspect ping -d celery@$$HOSTNAME --timeout=5",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+
+  # 6. Eval Worker (Celery single-slot, low priority, zero external egress)
+  worker-eval:
+    <<: *app-common
+    command: >-
+      celery -A apd.runtime.worker_eval:celery_app worker
+      --queues=eval --concurrency=1 --prefetch-multiplier=1 --loglevel=INFO
+    mem_limit: 2g
+    cpus: "1.0"
+    networks:
+      - apd_internal
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A apd.runtime.worker_eval:celery_app inspect ping -d celery@$$HOSTNAME --timeout=5",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+
+  # 7. External Parser Egress Proxy (max 1 in-flight request)
+  parser-proxy:
+    <<: *app-common
+    command: uvicorn apd.runtime.parser_proxy:app --host 0.0.0.0 --port 8101
+    environment:
+      <<: *app-env
+      APD_PROXY_MAX_INFLIGHT: ${APD_PROXY_MAX_INFLIGHT:-1}
+      APD_EXTERNAL_PARSER_API_KEY: ${APD_EXTERNAL_PARSER_API_KEY:-}
+    mem_limit: 512m
+    cpus: "0.5"
+    networks:
+      - apd_internal
+      - apd_egress
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # 8. Model Gateway Egress Proxy (max 1 in-flight request)
+  model-gateway:
+    <<: *app-common
+    command: uvicorn apd.runtime.model_gateway:app --host 0.0.0.0 --port 8102
+    environment:
+      <<: *app-env
+      APD_GATEWAY_MAX_INFLIGHT: ${APD_GATEWAY_MAX_INFLIGHT:-1}
+      APD_EXTERNAL_MODEL_API_KEY: ${APD_EXTERNAL_MODEL_API_KEY:-}
+    mem_limit: 512m
+    cpus: "0.5"
+    networks:
+      - apd_internal
+      - apd_egress
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8102/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+networks:
+  apd_internal:
+    driver: bridge
+    internal: true
+  apd_host:
+    driver: bridge
+  apd_egress:
+    driver: bridge
+
+volumes:
+  pg_data:
+  minio_data:
+  redis_data:
