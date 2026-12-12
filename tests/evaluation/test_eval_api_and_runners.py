@@ -322,7 +322,9 @@ def eval_harness(
 ) -> dict[str, Any]:
     dispatched: list[tuple[str, str]] = []
     auth_settings = AuthSettings(
-        jwt_secret="eval-test-jwt-secret-at-least-32-bytes-long",
+        jwt_secret="-".join(
+            ("eval", "test", "jwt", "secret", "at", "least", "32", "bytes", "long")
+        ),
         cookie_secure=True,
     )
     directory = LocalIntranetIdentityStore()

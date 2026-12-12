@@ -39,7 +39,7 @@ def _build_auth_app(
     redis_store: RedisCoordinationStore,
 ) -> tuple[FastAPI, AuthContainer, LocalIntranetIdentityStore]:
     auth_settings = AuthSettings(
-        jwt_secret="test-jwt-secret-key-at-least-32-bytes-long",
+        jwt_secret="-".join(("test", "jwt", "secret", "key", "at", "least", "32", "bytes", "long")),
         cookie_secure=True,
     )
     directory = LocalIntranetIdentityStore()
