@@ -1,6 +1,6 @@
 # 4 API 与通信契约设计
 
-**实施定稿**。依据 `../../requirement.md`、[信任边界](1_系统与技术架构设计.md)、[算法](2_AI能力与编排设计.md)和[数据字典](3_数据模型与存储设计.md)。路径相对内网同源 `/api/v1`。`<…>` 为脱敏占位符。共 55 条方法与路径组合，含 17 条双评测接口。Wave 2 交付 54 条，Wave 3 加看板并启用影子、Judge 和强制门禁策略。
+**实施定稿 v1.1**。依据 `../../requirement.md`、[增量单](../../requirement_delta_v1_1.md)、[信任边界](1_系统与技术架构设计.md)、[算法](2_AI能力与编排设计.md)和[数据字典](3_数据模型与存储设计.md)。路径相对内网同源 `/api/v1`。`<…>` 均为合成占位符。共 58 条方法与路径组合，含 17 条双评测接口。Wave 2 交付 57 条，Wave 3 加看板并启用影子、Judge 和强制门禁策略。
 
 ## 1. 通用约定
 
@@ -63,9 +63,9 @@
 
 | 能力 | `OPERATOR` | `REVIEWER` | `ADMIN` |
 |---|---|---|---|
-| 建公司、上传、定级、触发解析和填表 | 是 | — | — |
+| 建公司、上传、定级、触发解析、填表和套用默认 | 是 | — | — |
 | 授权公司的档案、证据、成品与报告 | 是 | 是 | — |
-| 异常字段纠错、独立复核脱敏副本和离线回流 | — | 是 | — |
+| 归属改绑或合并、异常字段纠错、独立复核脱敏副本和离线回流 | — | 是 | — |
 | 已发布模板清单 | 是 | 是 | 是 |
 | 模板导入、映射、修订、发布 | — | — | 是 |
 | 数据集、双评测、分数、去值报告 | — | — | 是 |
@@ -87,8 +87,10 @@
 |---|---|---|
 | `POST /companies` | `{"external_ref":"<opaque_ref>","display_name":"<company>"}` | 201，`{"company_id":"<company_id>","revision":1}` |
 | `GET /companies` | `?limit=20` | `items` 含 `company_id,display_name,active_profile_version_id` |
-| `POST /companies/{company_id}/batches` | 见下例，上传人显式指定 `sensitivity_level` 和文件清单 | 201，批次及逐文件 ID，`OPEN`，密级无默认值 |
-| `GET /batches/{batch_id}` | 无请求体 | `batch_id,company_id,sensitivity_level,status,documents`，逐件含 `doc_id,upload_status,received_parts,task_id`，未派单时任务为空 |
+| `POST /batches` | 见下例，`company_id` 可省略，必传 `sensitivity_level` 和文件清单 | 201，`OPEN`，未绑定返回 `company_id=null`，密级无默认值 |
+| `POST /companies/{company_id}/batches` | 保留已选公司入口，正文不重复传公司 | 201，与指定公司创建批次相同 |
+| `GET /batches/{batch_id}` | 无请求体 | `batch_id,company_id,binding_revision,resolution,sensitivity_level,status,documents`，逐件含 `doc_id,upload_status,received_parts,task_id`，未派单时任务为空 |
+| `POST /batches/{batch_id}/resolve-company` | `{"action":"REBIND","target_company_id":"<target_id>","binding_revision":1,"reason":"<reason_code>"}` | 200，`batch_id,company_id,binding_revision,resolution`，`action` 仅 `REBIND/MERGE` |
 | `PUT /batches/{batch_id}/documents/{doc_id}/parts/{part_no}` | 二进制分片、`Content-Range`、`X-Part-SHA256` | `{"part_no":1,"received":true}`，同号同摘要可重传 |
 | `POST /batches/{batch_id}/documents/{doc_id}/complete` | `{"part_count":1,"sha256":"<digest>"}` | `{"doc_id":"<doc_id>","upload_status":"READY"}` |
 | `POST /batches/{batch_id}/seal` | `{"route":"LOCAL"}`，缺省 `LOCAL`，`EXTERNAL` 只允许非敏感 | 202，`{"batch_id":"<batch_id>","status":"SEALED","tasks":[{"doc_id":"<doc_id>","task_id":"<task_id>","status":"QUEUED"}]}` |
@@ -103,9 +105,14 @@
 ```
 
 ```json
-{"batch_id":"<batch_id>","status":"OPEN","sensitivity_level":"SENSITIVE","part_size_bytes":8388608,"expires_at":"<time>",
+{"batch_id":"<batch_id>","company_id":null,"binding_revision":0,"resolution":{"method":"PENDING","alert_level":null},
+ "status":"OPEN","sensitivity_level":"SENSITIVE","part_size_bytes":8388608,"expires_at":"<time>",
  "documents":[{"client_ref":"d1","doc_id":"<doc_id_1>"},{"client_ref":"d2","doc_id":"<doc_id_2>"}]}
 ```
+
+**自动归属**。未指定公司时限有建公司权的组织操作员，绑定前仅上传人和获授权的处理身份可访问。首次 `FILL` 抽取后按 EIN 精确优先、归一化法定名称与注册州次之匹配。唯一命中验权后归属并生成新基版，未命中且身份充分自动新建。仅名称与州命中（无 EIN 等）返回 `resolution={"method":"NAME_STATE","alert_level":"YELLOW"}`，报告提示复核。不得覆盖矛盾 EIN。身份不明或多命中返回 `TASK_STATE_CONFLICT`，禁止泄露无权公司。
+
+**人工处理**。`REVIEWER` 须获批次与新旧公司授权，未绑定时须有该批次复核权限。只允许封包后无在途写入时处理。`REBIND` 指定或纠正归属，`MERGE` 将本批证据归入另一已有档案。条件更新绑定版，过期 `REQ_VERSION_CONFLICT`，状态不符 `TASK_STATE_CONFLICT`。审计前后归属、理由及操作者，立即隔离误绑版本并撤销受影响下载，下次按批次发起 `FILL` 在目标公司重建或融合，历史 PDF 不改写。
 
 按实体验型 PDF、PNG、JPG、TXT、DOCX、XLSX。默认每包 50 件、单件 100 MiB、总计 500 MiB、24 小时内封包。每件从 1 按 8 MiB 编片，末片可短，支持乱序和多文件并发，最多 3 流。`application/octet-stream`，如 `Content-Range: bytes 0-4095/4096`。校验长度、边界、片及整件 SHA-256 十六进制摘要。缺片补传，整件损坏置 `REJECTED`，原件或密级变化新建批次，过期返回 410。
 
@@ -138,21 +145,22 @@
  "mapping_status":"APPROVED","default_rule":null}
 ```
 
-`field_paths` 按位置展开为 `template_mappings`，拒绝未知或跨版本路径、可执行表达式、动态项默认和越权默认。`COORDINATE_OVERLAY` 只返回识别结果，发布和填表拒绝。禁止修改已发布版本。
+`field_paths` 按位置展开为 `template_mappings`，支持受控地址拼接、Checkbox/Radio 导出值映射。专属补抽改用空 `field_paths` 加 `parameters.ad_hoc={field_path,value_type,description}`，只生成一条无标准定义的模板映射。管理员确认发布后自动复用。拒绝未知或跨版本标准路径、可执行表达式、动态项默认和越权默认。`COORDINATE_OVERLAY` 只返回识别结果，发布和填表拒绝。禁止修改已发布版本。
 
 ### 4.2 填表与下载
 
 | 方法与路径 | 请求 | 响应 |
 |---|---|---|
 | `POST /fill-tasks` | 见示例，`batch_id` 与 `base_profile_version_id` 恰选一个 | 202，`task_id,status,stage`，`Location` 指向统一任务查询 |
-| `GET /fill-tasks/{task_id}` | 无请求体 | `task_id,status,template_id,base_profile_version_id,as_of_date,render_check,pdf_available,errors` |
-| `GET /fill-tasks/{task_id}/fields` | 可按 `value_source_tier,render_status` 筛选 | 按域返回 `field_id,output_value,value_source_tier,confidence,render_status,reason,inputs` |
-| `GET /fill-tasks/{task_id}/report` | 可按 `exceptions_only=true` 筛选 | `summary,missing_required,uncovered_documents,checks,items`，含来源、定位引用和待补项 |
-| `POST /fill-tasks/{task_id}/download` | `{"purpose":"<purpose_code>"}` | `{"url":"<temporary_internal_url>","expires_at":"<time>","sha256":"<digest>"}`，仅可下载成品 |
-| `GET /downloads/{ticket_id}` | 签发 URL 的短时签名参数及同主体 Bearer | 200，`application/pdf`、`Content-Disposition: attachment`，内网流式下载 |
+| `POST /fill-tasks/{task_id}/apply-defaults` | `{"confirmed":true}`，原任务 ID，业务员显式确认 | 202，`task_id,source_task_id,status,stage,defaults_applied`，`Location` 指向新的 `FILL` |
+| `GET /fill-tasks/{task_id}` | 无请求体 | `task_id,status,company_id,resolution,template_id,base_profile_version_id,as_of_date,source_task_id,defaults_applied,task_trust_score,has_red_alerts,render_check,pdf_available,errors` |
+| `GET /fill-tasks/{task_id}/fields` | 可按 `value_source_tier,render_status,alert_level` 筛选 | 按域返回 `field_id,output_value,value_source_tier,confidence_score,alert_level,conflicts,render_status,reason,inputs` |
+| `GET /fill-tasks/{task_id}/report` | 可按 `exceptions_only=true` 筛选 | `task_trust_score,has_red_alerts,resolution,conflicts,summary,missing_required,uncovered_documents,checks,items`，逐域项同字段接口并附证据与待补项 |
+| `POST /fill-tasks/{task_id}/download` | `{"purpose":"<purpose_code>"}` | `{"url":"<temporary_internal_url>","expires_at":"<time>","sha256":"<digest>","has_red_alerts":true}`，仅可下载成品 |
+| `GET /downloads/{ticket_id}` | 签发 URL 的短时签名参数及同主体 Bearer | 200，`application/pdf`、`Content-Disposition: attachment`，响应头 `X-Has-Red-Alerts: true` 或 `false` |
 
 ```json
-{"company_id":"<company_id>","batch_id":"<batch_id>","template_id":"<template_id>","as_of_date":"<business_date>"}
+{"batch_id":"<batch_id>","template_id":"<template_id>","as_of_date":"<business_date>"}
 ```
 
 ```json
@@ -163,16 +171,22 @@
 {"task_id":"<task_id>","status":"QUEUED","stage":"VALIDATE"}
 ```
 
-按批次触发须封包、全部逐件任务终态且至少一份有可用 IR，冻结每件最新任务和产物，不回用旧件。复用时 `base_profile_version_id` 即同公司档案的 `profile_version_id`。日期缺省为服务器冻结业务日，模板须已发布。动态项仅限原批次。`PROJECTION` 按需生成，无版本号。`inputs` 映射自 `provenance.inputs`，每项含 `position,profile_field_id,field_path`，无基础输入时为空数组，另返规则、文档或模板依据。
+按批次触发可省略 `company_id`，提供时须与已绑定公司一致。须封包、全部逐件任务终态且至少一份可抽取 IR，冻结每件最新任务和产物，不回用旧件。复用时 `base_profile_version_id` 即同公司档案的 `profile_version_id`。日期缺省为服务器冻结业务日，模板须已发布。可选 `application` 按注册路径提供 `{value,evidence}`，证据形状见 §4.3，限本次申请。模板专属值从冻结 `ir.v1` 即时补抽，两者仅存当次任务。`PROJECTION` 无版本号。`inputs` 每项含 `position,profile_field_id,field_path`，任务输入的 `profile_field_id=null`，无输入取 `[]`，另返规则、文档或模板依据。
+
+**默认基线**。`POST /fill-tasks` 禁止传默认开关，初次仅写 `DOCUMENT_EXTRACTED/RULE_DERIVED`，合规默认空项为 `ABSTAIN_NULL`。`POST /api/v1/fill-tasks/{task_id}/apply-defaults` 复验源任务授权、有效绑定、可用成品及已发布模板。未明确确认报 `REQ_INVALID`，非成功或部分成功、已套用或无适用空项报 `TASK_STATE_CONFLICT`。沿用 §1 幂等，冻结源任务输入与基线版本，仅补无相反证据的适用空项为 `TEMPLATE_DEFAULT`。重新渲染、质检、出报告和下载，审计确认人，不覆盖原成品或新建档案。沿用原任务阶段、事件与轮询协议。
+
+**实时质检**。每次填表均执行文档 2 §7 的本地确定性校验，逐域 `confidence_score` 和 `task_trust_score` 均为 0–1，任务质检完成前分数与红警标志可空。`alert_level=GREEN/YELLOW/RED`。报告顶层 `conflicts[]` 汇总全部同件、跨件与新旧冲突（含已裁决和未映射项），逐域含关联组，形状见 §4.3。任一字段或文档 `RED` 时，报告及下载签发均返回 `has_red_alerts=true`，文件流头同步为真，客户端在报告及下载前醒目提示核查。无红警返回 `false`。汇总不受分页或筛选影响，红警本身不阻断下载。
 
 **来源与确认状态**。字段与逐域结果的 `value_source_tier` 仅允许 `DOCUMENT_EXTRACTED`、`RULE_DERIVED`、`TEMPLATE_DEFAULT`、`ABSTAIN_NULL`。推导和默认分别返回规则及模板依赖，实证沿 `inputs` 定位原件，弃权值为 `null` 并返回原因。档案 `confirmation_status` 为 `AUTO_CONFIRMED`、`HUMAN_CONFIRMED`、`LOW_CONFIDENCE`、`CONFLICT` 或 `MISSING`。两者均由服务端判定，不接受客户端改写。
 
-**部分成功示例**。HTTP 200 查询可用成品，未确认必填域留空，客户端展示异常与报告，不能将该状态显示为全部完成。
+**部分成功示例**。HTTP 200 查询可用成品。低分或冲突有可写值仍直出，缺依据的必填域留空。客户端展示异常与报告，不能将该状态显示为全部完成。
 
 ```json
 {"request_id":"<request_id>","code":"PARTIAL_SUCCESS","message":"成品可用，存在待补字段",
  "data":{"task_id":"<task_id>","status":"PARTIAL_SUCCESS","template_id":"<template_id>",
+   "company_id":"<company_id>","resolution":{"method":"EIN","alert_level":null},
    "base_profile_version_id":"<base_profile_version_id>","as_of_date":"<business_date>",
+   "source_task_id":null,"defaults_applied":false,"task_trust_score":0.89,"has_red_alerts":true,
    "pdf_available":true,"render_check":{"page_count":11,"verified_count":165,"blank_count":1,"failed_count":0,"checks":[]},
    "errors":[{"scope":"FIELD","ref_id":"<template_field_id>","code":"FIELD_REQUIRED_MISSING","retryable":false}]},
  "errors":[{"scope":"FIELD","ref_id":"<template_field_id>","code":"FIELD_REQUIRED_MISSING","retryable":false}],"meta":{}}
@@ -191,9 +205,11 @@
 | `POST /companies/{company_id}/corrections` | 当前公司 `If-Match`、基版、异常字段、修正值、理由、证据 | 201，`correction_id,profile_version_id,version_no,changed_paths` 和新 `ETag` |
 
 ```json
-{"profile_field_id":"<profile_field_id>","field_path":"company.legal_name","normalized_value":null,
- "value_source_tier":"ABSTAIN_NULL","confidence":null,"confirmation_status":"CONFLICT","reason":"UNRESOLVED",
- "conflicts":[{"normalized_value":"<candidate>","confidence":0.74,"evidence":[{"doc_id":"<doc_id>","page":1,"element_id":"e1"}]}]}
+{"profile_field_id":"<profile_field_id>","field_path":"company.legal_name","normalized_value":"<synthetic_a>",
+ "value_source_tier":"DOCUMENT_EXTRACTED","confidence_score":0.74,"alert_level":"YELLOW","confirmation_status":"CONFLICT","reason":"<fallback_reason>",
+ "conflicts":[{"field_path":"company.legal_name","selected_value":"<synthetic_a>","decision":"FALLBACK","reason":"<fallback_reason>",
+   "candidates":[{"normalized_value":"<synthetic_a>","authority_level":1,"doc_id":"<doc_a>","page":1,"evidence_snippet":"<synthetic_a>"},
+                 {"normalized_value":"<synthetic_b>","authority_level":4,"doc_id":"<doc_b>","page":2,"evidence_snippet":"<synthetic_b>"}]}]}
 ```
 
 ```json
@@ -206,7 +222,7 @@
 {"correction_id":"<correction_id>","profile_version_id":"<new_base_id>","version_no":2,"changed_paths":["company.legal_name"]}
 ```
 
-仅接收当前基础档案中 `LOW_CONFIDENCE/CONFLICT/MISSING` 的实证纠错。服务端从旧行取旧值，核验证据归属、规范值与权限，生成 `HUMAN_CONFIRMED` 的 `DOCUMENT_EXTRACTED`，原有推导重新计算。无依据时拒绝写值，补充材料另建批次。模板问题走模板纠错。新 PDF 必须显式触发新任务。
+接收当前基础档案中 `LOW_CONFIDENCE/CONFLICT/MISSING` 或带黄红警的实证纠错，包含模型已裁决冲突。服务端从旧行取旧值，核验证据归属、规范值与权限，生成 `HUMAN_CONFIRMED` 的 `DOCUMENT_EXTRACTED`，保留冲突轨迹，原有推导重新计算。无依据时拒绝写值，补充材料另建批次。模板问题走模板纠错。新 PDF 必须显式触发新任务。
 
 ## 5. 双评测作为独立资源
 
@@ -216,7 +232,7 @@
 |---|---|---|
 | `POST /eval/datasets` | `{"dataset_key":"<key>","kind":"GOLDEN"}` | 201，`dataset_id,version_no,status`，初始 `DRAFT` |
 | `GET /eval/datasets` | `?kind=GOLDEN&status=FROZEN` | `items` 含 `dataset_id,version_no,kind,status,sample_count` |
-| `POST /eval/datasets/{dataset_id}/samples` | `multipart/form-data`，`metadata` 如下，`gold` 为可选受控 JSON 附件 | 201，`sample_id,sample_hash,sensitivity_level`，从已授权封包生成清单，不能自报降级 |
+| `POST /eval/datasets/{dataset_id}/samples` | `multipart/form-data`，`metadata` 如下，`gold` 为受控 JSON（`GOLDEN` 必传），批量端到端真值另附人工标准 `gold_pdf` | 201，`sample_id,sample_hash,sensitivity_level`，服务端绑定答案摘要，仅评分可读，从已授权封包生成清单，不能自报降级 |
 | `GET /eval/datasets/{dataset_id}/samples` | 可按 `split` 过滤 | `items` 含 `sample_id,sample_ref,split,tags,has_gold`，不含答案 |
 | `POST /eval/datasets/{dataset_id}/samples/{sample_id}/release` | `{"decision":"APPROVE","reason":"<reason_code>"}` | `{"release_audit_id":"<audit_id>"}`，仅独立审查已单独上传的脱敏副本 |
 | `POST /eval/datasets/{dataset_id}/freeze` | `{"expected_sample_count":120}` | `dataset_id,status,manifest_hash`，校验标注、来源、划分和发布记录后冻结 |
@@ -226,7 +242,7 @@
  "split":"HOLDOUT","tags":{"format":"PDF","multi_page":true,"redacted_copy":true}}
 ```
 
-黄金包强制独立 `gold` 附件，结构按文档 3，含预期空值、允许证据、标准表格和填表结果。脱敏副本须先在内网独立处理、人工重新定级为非敏感、分开上传并复核，原批次不变。冻结后只读。影子由内部采样器创建有限窗口的 `SHADOW` 数据集，自动引用经授权原件，不进入黄金集。
+黄金包强制独立 `gold` 附件，结构按文档 3 §3.7。端到端按人工标准 PDF 复标规范字段、预期空值、来源及填表结果，仅少量难图另附转录和表格结构，模型回归附允许证据。脱敏副本须先在内网独立处理、人工重新定级为非敏感、分开上传并复核，原批次不变。冻结后只读。影子由内部采样器创建有限窗口的 `SHADOW` 数据集，自动引用经授权原件，不进入黄金集。
 
 ### 5.2 解析引擎
 
@@ -282,7 +298,7 @@
  "gate_status":"FAIL","reasons":["ABSTENTION_BELOW_GATE"]}]}
 ```
 
-每次矩阵限同用途。后端冻结模型修订、基线和门禁策略，入参 `gate_policy` 为版本名，存储展开为含模式、版本和阈值的 JSONB，`gate_mode` 取其 `mode`。禁止客户端覆盖策略。Wave 1～2 固定 `REPORT_ONLY`，只报告不阻断，`judge_score=null`。上例为 Wave 3 批准启用 `ENFORCE` 后的示意，首次无基线记 `INSUFFICIENT`（明确失败优先）。层分 0–1、总分 0–100。线上与离线分列。两种评测共用任务取消、订阅及轮询，重跑使用新幂等键。
+每次矩阵限同用途。后端冻结模型修订、基线和门禁策略，入参 `gate_policy` 为版本名，存储展开为含模式、版本和阈值的 JSONB，`gate_mode` 取其 `mode`。禁止客户端覆盖策略。Wave 1～2 固定 `REPORT_ONLY`，只报告不阻断，`judge_score=null`。上例为 Wave 3 批准启用 `ENFORCE` 后的示意，首次无基线记 `INSUFFICIENT`（明确失败优先）。层分 0–1、总分 0–100。线上与离线分列。`SENSITIVE` 线上质检仅本地确定性执行，任何模式严禁外部 LLM-as-a-Judge，违规返回 `POLICY_EGRESS_DENIED`。两种评测共用任务取消、订阅及轮询，重跑使用新幂等键。
 
 ## 6. 异步协议
 
@@ -321,7 +337,7 @@ data: {"task_id":"<task_id>","revision":13,"status":"RUNNING","stage":"VERIFY","
 | `stage_changed` | `{"status":"RUNNING","stage":"EXTRACT","completed_units":0,"total_units":166}` | 状态或阶段改变，包括排队与最终终态 |
 | `doc_parsed` | `{"doc_id":"<doc_id>","page_count":3,"failed_page_count":0}` | 有效 IR 提交，属于 `PARSE` |
 | `field_extracted` | `{"profile_version_id":"<base_id>","field_path":"company.legal_name","confirmation_status":"AUTO_CONFIRMED","value_source_tier":"DOCUMENT_EXTRACTED"}` | 字段持久化，无原值与片段 |
-| `pdf_ready` | `{"base_profile_version_id":"<base_id>","pdf_available":true}` | 成品已验证且可鉴权下载，无签名地址 |
+| `pdf_ready` | `{"base_profile_version_id":"<base_id>","pdf_available":true,"has_red_alerts":true}` | 成品已验证且可鉴权下载，无签名地址 |
 | `eval_progress` | `{"completed_units":20,"total_units":120,"failed_units":1}` | 两类评测的单元提交 |
 | `error` | `{"code":"UPSTREAM_TIMEOUT","scope":"DOCUMENT","ref_id":"<doc_id>","retryable":true}` | 业务错误，可恢复与否由状态和重试标志判断 |
 
