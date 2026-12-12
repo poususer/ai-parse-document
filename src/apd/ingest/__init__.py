@@ -1,0 +1,62 @@
+"""Wave 2 ingest module implementing API §3 (11 routes), chunked upload, and parse dispatch."""
+
+from apd.ingest.router import create_ingest_app, create_ingest_router
+from apd.ingest.runner import ParseTaskRunner, is_download_binding_valid
+from apd.ingest.schemas import (
+    BatchCreatedData,
+    BatchCreatedDocItem,
+    BatchDetailData,
+    BatchDocumentDetailItem,
+    BatchResolutionView,
+    CompanyCreatedData,
+    CompanyListItem,
+    CompleteDocumentData,
+    CompleteDocumentRequest,
+    CreateBatchRequest,
+    CreateCompanyBatchRequest,
+    CreateCompanyRequest,
+    DocumentManifestItem,
+    DocumentParseDetailData,
+    PartUploadData,
+    ResolveCompanyData,
+    ResolveCompanyRequest,
+    SealBatchData,
+    SealBatchRequest,
+    SealBatchTaskItem,
+    TriggerParseJobData,
+    TriggerParseJobRequest,
+)
+from apd.ingest.service import IngestService, ServiceResult
+from apd.ingest.validation import load_actor_principal
+
+__all__ = [
+    "BatchCreatedData",
+    "BatchCreatedDocItem",
+    "BatchDetailData",
+    "BatchDocumentDetailItem",
+    "BatchResolutionView",
+    "CompanyCreatedData",
+    "CompanyListItem",
+    "CompleteDocumentData",
+    "CompleteDocumentRequest",
+    "CreateBatchRequest",
+    "CreateCompanyBatchRequest",
+    "CreateCompanyRequest",
+    "DocumentManifestItem",
+    "DocumentParseDetailData",
+    "IngestService",
+    "ParseTaskRunner",
+    "PartUploadData",
+    "ResolveCompanyData",
+    "ResolveCompanyRequest",
+    "SealBatchData",
+    "SealBatchRequest",
+    "SealBatchTaskItem",
+    "ServiceResult",
+    "TriggerParseJobData",
+    "TriggerParseJobRequest",
+    "create_ingest_app",
+    "create_ingest_router",
+    "is_download_binding_valid",
+    "load_actor_principal",
+]

@@ -25,7 +25,14 @@ from apd.parsing.common import (
     normalize_rotation,
     parse_and_verify_td3_mrz,
 )
+from apd.parsing.decoders import (
+    AamvaDlBackResult,
+    DefaultSpecializedDecoder,
+    parse_aamva_pdf417,
+)
+from apd.parsing.external import ProxyExternalParserAdapter
 from apd.parsing.image_parser import SpecializedDecoder
+from apd.parsing.office_parser import parse_docx_bytes, parse_xlsx_bytes
 from apd.parsing.redaction import (
     ISOLATED_TOKEN,
     REDACTED_TOKEN,
@@ -42,10 +49,12 @@ __all__ = [
     "ISOLATED_TOKEN",
     "REDACTED_TOKEN",
     "REDACTION_RULE_VERSION",
+    "AamvaDlBackResult",
     "AuditHook",
     "CleanResult",
     "CredentialCleaner",
     "CredentialIsolationError",
+    "DefaultSpecializedDecoder",
     "ImagePreClassifier",
     "InMemoryObjectStore",
     "LocalParserAdapter",
@@ -53,6 +62,7 @@ __all__ = [
     "PageClassificationResult",
     "ParsedOcrElement",
     "ParsedOcrPage",
+    "ProxyExternalParserAdapter",
     "SpecializedDecoder",
     "TD3MrzResult",
     "UnsupportedPackageExpander",
@@ -66,6 +76,9 @@ __all__ = [
     "normalize_bbox",
     "normalize_rotation",
     "normalize_separators",
+    "parse_aamva_pdf417",
     "parse_and_verify_td3_mrz",
+    "parse_docx_bytes",
+    "parse_xlsx_bytes",
     "pre_classify_image_metadata",
 ]
