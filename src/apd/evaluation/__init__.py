@@ -1,0 +1,63 @@
+"""Evaluation service layer: deterministic verify and dual-eval REPORT_ONLY baseline."""
+
+from apd.evaluation.checks import (
+    compute_mrz_check_digit,
+    compute_recomputable_confidence,
+    compute_task_trust_score,
+    max_alert,
+    parse_iso_date,
+    verify_aba_routing_check_digit,
+    verify_cbp_importer_number,
+    verify_ein_format,
+    verify_email_format,
+    verify_expiry_date,
+    verify_luhn_check_digit,
+    verify_mrz_check_digit,
+    verify_mrz_td3_line2,
+    verify_ssn_format,
+    verify_zip_format,
+)
+from apd.evaluation.dataset import EvalSampleSpec, FrozenEvalDataset, freeze_eval_dataset
+from apd.evaluation.metrics import (
+    LlmSampleOutcome,
+    ParserSampleOutcome,
+    aggregate_llm_metrics,
+    aggregate_parser_metrics,
+    compute_llm_total_score,
+    compute_rule_score,
+    make_rational_metric,
+    not_enabled_metric,
+)
+from apd.evaluation.service import LlmRunnerFn, LocalEvaluationService, ParserRunnerFn
+
+__all__ = [
+    "EvalSampleSpec",
+    "FrozenEvalDataset",
+    "LlmRunnerFn",
+    "LlmSampleOutcome",
+    "LocalEvaluationService",
+    "ParserRunnerFn",
+    "ParserSampleOutcome",
+    "aggregate_llm_metrics",
+    "aggregate_parser_metrics",
+    "compute_llm_total_score",
+    "compute_mrz_check_digit",
+    "compute_recomputable_confidence",
+    "compute_rule_score",
+    "compute_task_trust_score",
+    "freeze_eval_dataset",
+    "make_rational_metric",
+    "max_alert",
+    "not_enabled_metric",
+    "parse_iso_date",
+    "verify_aba_routing_check_digit",
+    "verify_cbp_importer_number",
+    "verify_ein_format",
+    "verify_email_format",
+    "verify_expiry_date",
+    "verify_luhn_check_digit",
+    "verify_mrz_check_digit",
+    "verify_mrz_td3_line2",
+    "verify_ssn_format",
+    "verify_zip_format",
+]
