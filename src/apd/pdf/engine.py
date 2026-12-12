@@ -176,6 +176,35 @@ def _has_ap_stream(doc: Any, widget_xref: int) -> bool:
     return str(n_type) == "dict"
 
 
+def _has_cjk_font_resource(doc: Any, widget_xref: int) -> bool:
+    """Verify that a widget's /AP /N stream embeds/references a non-Latin/Type0 CJK font."""
+    n_type, n_val = doc.xref_get_key(widget_xref, "AP/N")
+    if n_type != "xref" or not n_val:
+        return False
+    n_xref = int(str(n_val).split()[0])
+    f_type, f_val = doc.xref_get_key(n_xref, "Resources/Font")
+    if f_type == "null" or not f_val:
+        return False
+    font_obj_str = str(f_val)
+    if f_type == "xref":
+        f_xref = int(font_obj_str.split()[0])
+        font_obj_str = str(doc.xref_object(f_xref))
+    for match in re.finditer(r"(\d+)\s+0\s+R", font_obj_str):
+        child_xref = int(match.group(1))
+        child_obj = str(doc.xref_object(child_xref))
+        if (
+            "/Type0" in child_obj
+            or "/CIDFont" in child_obj
+            or "/DescendantFonts" in child_obj
+            or "/UniGB" in child_obj
+            or "/UniCNS" in child_obj
+            or "/UniJIS" in child_obj
+            or "/UniKS" in child_obj
+        ):
+            return True
+    return False
+
+
 def derive_fill_task_status(fill_plan: FillPlan, render_result: RenderResult) -> TaskStatus:
     """Derive Wave 1 FILL task status from FillPlan and RenderResult."""
     if render_result.render_check.failed_count > 0 or render_result.pdf_bytes is None:
@@ -600,6 +629,15 @@ class LocalPdfEngine:
                         break
 
                     if not is_btn and expected_val.strip():
+                        if _has_non_ascii(expected_val) and not _has_cjk_font_resource(
+                            reopen_doc, r_widget.xref
+                        ):
+                            glyph_ok = False
+                            verify_fail_code = "MISSING_CJK_FONT_RESOURCE"
+                            verify_fail_msg = (
+                                f"Widget {field_plan.field_id!r} lacks embedded Type0/CJK font"
+                            )
+                            break
                         r = r_widget.rect
                         clip_box = _FITZ.Rect(r.x0 - 2.0, r.y0 - 2.0, r.x1 + 2.0, r.y1 + 2.0)
                         extracted = str(r_page.get_text("text", clip=clip_box))
