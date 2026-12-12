@@ -1,0 +1,21 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Sensitive real client sample materials (NEVER commit to Git)
+docs/2026092404BrightCrate Global LLC/
+docs/*填表样例*.pdf
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
