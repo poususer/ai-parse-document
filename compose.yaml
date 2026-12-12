@@ -16,6 +16,8 @@ x-app-common: &app-common
     APD_CELERY_BROKER_URL: redis://redis:6379/1
     APD_CELERY_RESULT_BACKEND: redis://redis:6379/2
     APD_JWT_SECRET: ${APD_JWT_SECRET:-local-dev-jwt-secret-change-me}
+    APD_COOKIE_SECURE: ${APD_COOKIE_SECURE:-false}
+    APD_DEV_DEFAULT_PASSWORD: ${APD_DEV_DEFAULT_PASSWORD:-Dev123456!}
     APD_HMAC_KEY: ${APD_HMAC_KEY:-local-dev-hmac-key-change-me}
     APD_ENCRYPTION_KEY: ${APD_ENCRYPTION_KEY:-local-dev-enc-key-change-me}
     APD_HEAVY_COMPUTE_CONCURRENCY: ${APD_HEAVY_COMPUTE_CONCURRENCY:-1}

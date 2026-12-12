@@ -1,4 +1,4 @@
-name: Wave 1 CI
+name: Wave 2 CI
 
 on:
   push:
@@ -138,6 +138,36 @@ jobs:
           fi
           echo "APD_BLANK_PDF=${TARGET_PDF}" >> "${GITHUB_ENV}"
 
+      - name: Validate Compose, start PostgreSQL/MinIO/Redis, migrate & boot 8 services
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose config --quiet
+          docker compose up -d --wait postgres minio redis
+          python -m alembic upgrade head
+          docker compose up -d --build --wait
+          docker compose ps
+
+      - name: Run Wave 2 three-store integration tests (zero skipped)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WAVE2_XML="${RUNNER_TEMP}/wave2-junit.xml"
+          python -m pytest -q tests/integration -m wave2 --junitxml="${WAVE2_XML}"
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          root = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "wave2-junit.xml")).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          assert total > 0, "Wave 2 integration suite collected 0 tests"
+          assert skipped == 0, f"Wave 2 integration suite had {skipped} skipped tests"
+          assert failures == 0 and errors == 0, f"Wave 2 failures={failures}, errors={errors}"
+          print(f"Wave 2 integration suite verified: {total} passed, 0 skipped")
+          PY
+
       - name: Run 166-field smoke tests (non-zero passed, zero skipped)
         shell: bash
         run: |
@@ -271,3 +301,8 @@ jobs:
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
           REPO_SHA=$(sha256sum "docs/Customs_Bond_Client_Application_Fillable空白表格.pdf" | awk '{print $1}')
           test "${REPO_SHA}" = "${EXPECTED_SHA}"
+
+      - name: Tear down Wave 2 Compose stack
+        if: always()
+        shell: bash
+        run: docker compose down -v --remove-orphans
