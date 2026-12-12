@@ -16,6 +16,7 @@ from apd.policy.masking import (
     MaskingMappingStore,
     OutboundResponseItem,
     PiiMasker,
+    RedisEncryptedMaskStore,
     RestoredItem,
 )
 from apd.policy.rbac import (
@@ -55,6 +56,7 @@ __all__ = [
     "Permission",
     "PiiMasker",
     "PolicyDecision",
+    "RedisEncryptedMaskStore",
     "RestoredItem",
     "RoleGrant",
     "authorize",

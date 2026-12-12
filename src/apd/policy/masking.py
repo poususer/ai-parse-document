@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import Field, model_validator
+
+if TYPE_CHECKING:
+    from redis import Redis
 
 from apd.contracts import (
     ApdContractError,
@@ -162,6 +166,51 @@ class InMemoryEncryptedMaskStore:
         if call_id in self._records:
             _, exp = self._records[call_id]
             self._records[call_id] = (tampered, exp)
+
+
+class RedisEncryptedMaskStore:
+    """Redis-backed encrypted ephemeral mapping store (`apd:v1:mask:{call_id}`)."""
+
+    def __init__(
+        self,
+        client: Redis,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+        key_prefix: str = "apd:v1:mask:",
+    ) -> None:
+        self._client = client
+        self._now_fn = now_fn or (lambda: datetime.now(UTC))
+        self._key_prefix = key_prefix
+
+    def _key(self, call_id: str) -> str:
+        return f"{self._key_prefix}{call_id}"
+
+    def put_encrypted(self, call_id: str, ciphertext: bytes, expires_at: datetime) -> None:
+        """Persist encrypted ciphertext in Redis with bounded TTL (max 600s)."""
+        now = self._now_fn()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        exp = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=UTC)
+        remaining = (exp - now).total_seconds()
+        if remaining <= 0:
+            return
+        ttl_seconds = max(1, min(MAX_MASK_TTL_SECONDS, math.ceil(remaining)))
+        self._client.set(self._key(call_id), ciphertext, ex=ttl_seconds)
+
+    def pop_encrypted(self, call_id: str) -> bytes | None:
+        """Atomically read and delete ciphertext from Redis; return None if missing/expired."""
+        key = self._key(call_id)
+        pipe = self._client.pipeline()
+        pipe.get(key)
+        pipe.delete(key)
+        raw, _ = pipe.execute()
+        if raw is None:
+            return None
+        return raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
+
+    def has_key(self, call_id: str) -> bool:
+        """Return True if an unconsumed mapping key exists in Redis."""
+        return bool(self._client.exists(self._key(call_id)))
 
 
 def _deny_egress(reason: str, *, ref_id: str, field_path: str | None = None) -> ApdContractError:
@@ -457,5 +506,6 @@ __all__ = [
     "MaskingMappingStore",
     "OutboundResponseItem",
     "PiiMasker",
+    "RedisEncryptedMaskStore",
     "RestoredItem",
 ]

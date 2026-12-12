@@ -25,6 +25,7 @@ from apd.contracts import (
     SourceRef,
     ValueSourceTier,
 )
+from apd.profiles.calibration import ConfidenceCalibrator
 from apd.profiles.extractor import extract_batch_candidates
 from apd.profiles.resolver import (
     CompanyDirectory,
@@ -168,6 +169,7 @@ class DefaultProfileService:
         company_directory: CompanyDirectory | None = None,
         model_gateway: ModelGateway | None = None,
         source_refs_by_doc_id: Mapping[str, SourceRef] | None = None,
+        calibrator: ConfidenceCalibrator | None = None,
     ) -> None:
         self._ir_loader = _resolve_ir_loader(ir_loader)
         self._company_directory: CompanyDirectory = (
@@ -175,6 +177,7 @@ class DefaultProfileService:
         )
         self._model_gateway = model_gateway
         self._source_refs_by_doc_id = dict(source_refs_by_doc_id or {})
+        self._calibrator = calibrator
 
     @property
     def company_directory(self) -> CompanyDirectory:
@@ -231,6 +234,7 @@ class DefaultProfileService:
             if not c.field_path.startswith(DYNAMIC_FIELD_PREFIXES)
         ]
 
+        parser_ver = request.ir_refs[0].parser_version if request.ir_refs else "local-cpu@1"
         extracted_fields, all_conflicts, model_revision = fuse_and_arbitrate(
             candidates=static_candidates,
             document_refs=document_refs,
@@ -238,6 +242,8 @@ class DefaultProfileService:
             sensitivity_level=max_sensitivity,
             source_refs=source_refs,
             task_id=f"fuse-{request.batch_id}",
+            calibrator=self._calibrator,
+            parser_version=parser_ver,
         )
 
         merged_fields = _merge_with_base_fields(extracted_fields, request.base_profile)

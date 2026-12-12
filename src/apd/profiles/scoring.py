@@ -27,6 +27,7 @@ from apd.contracts import (
     SourceRef,
     ValueSourceTier,
 )
+from apd.profiles.calibration import ConfidenceCalibrator
 from apd.profiles.extractor import ExtractedCandidate
 from apd.profiles.normalizer import is_city_spelling_typo
 
@@ -378,6 +379,20 @@ def _try_model_arbitration(
                             dec.reason,
                             res.model_revision,
                         )
+    if res.structured_output:
+        raw_sel = res.structured_output.get("selected_candidate_id")
+        raw_reason = str(res.structured_output.get("reason") or "MODEL_ARBITRATED")
+        if isinstance(raw_sel, str) and raw_sel:
+            mapped_id = alias_to_cand_id.get(raw_sel, raw_sel)
+            if mapped_id in valid_ids:
+                for cc in conflict_candidates:
+                    if cc.candidate_id == mapped_id:
+                        return (
+                            cc.normalized_value,
+                            ConflictDecision.MODEL,
+                            raw_reason,
+                            res.model_revision,
+                        )
     return (
         None,
         ConflictDecision.FALLBACK,
@@ -410,6 +425,8 @@ def fuse_and_arbitrate(
     sensitivity_level: SensitivityLevel,
     source_refs: list[SourceRef],
     task_id: str,
+    calibrator: ConfidenceCalibrator | None = None,
+    parser_version: str = "local-cpu@1",
 ) -> tuple[list[ProfileField], list[ConflictRecord], str]:
     """Fuse grounded candidates, score confidence, and resolve/record all conflicts."""
     by_path: dict[str, list[ExtractedCandidate]] = {}
@@ -492,7 +509,17 @@ def fuse_and_arbitrate(
         # Deduplicate evidence refs for the selected group
         seen_ev: set[tuple[str, int, str | None, str | None]] = set()
         evidences: list[EvidenceRef] = []
-        trace_items: list[str] = ["uncalibrated_raw_score"]
+        if calibrator is not None:
+            cal_res = calibrator.calibrate(
+                selected_group.confidence_score,
+                field_path=field_path,
+                parser_version=parser_version,
+            )
+            effective_score = cal_res.calibrated_score
+            trace_items: list[str] = [cal_res.calibration_scope]
+        else:
+            effective_score = selected_group.confidence_score
+            trace_items = ["uncalibrated_raw_score"]
         for c in selected_group.candidates:
             ev_key = (c.doc_id, c.page, c.evidence.element_id, c.evidence.evidence_snippet)
             if ev_key not in seen_ev:
@@ -511,13 +538,13 @@ def fuse_and_arbitrate(
             alert_level = AlertLevel.YELLOW
             if mrz_date_resolved or (
                 field_conflicts[0].decision == ConflictDecision.MODEL
-                and selected_group.confidence_score >= threshold
+                and effective_score >= threshold
             ):
                 conf_status = ConfirmationStatus.AUTO_CONFIRMED
             else:
                 conf_status = ConfirmationStatus.CONFLICT
             reason_str = field_conflicts[0].reason
-        elif selected_group.confidence_score < threshold:
+        elif effective_score < threshold:
             alert_level = AlertLevel.YELLOW
             conf_status = ConfirmationStatus.LOW_CONFIDENCE
             reason_str = "BELOW_CONFIRMATION_THRESHOLD"
@@ -535,7 +562,7 @@ def fuse_and_arbitrate(
                 raw_value=rep_cand.raw_value,
                 normalized_value=selected_group.normalized_value,
                 value_source_tier=ValueSourceTier.DOCUMENT_EXTRACTED,
-                confidence_score=selected_group.confidence_score,
+                confidence_score=effective_score,
                 alert_level=alert_level,
                 confirmation_status=conf_status,
                 evidence=evidences,
