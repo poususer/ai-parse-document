@@ -1,5 +1,19 @@
-"""Wave 1 Profile & Rule Engine package (apd.profiles)."""
+"""Profile & Rule Engine package (apd.profiles)."""
 
+from apd.profiles.adhoc import AdHocFieldExtractor, collect_ad_hoc_specs
+from apd.profiles.calibration import (
+    BucketStat,
+    CalibratedScore,
+    CalibrationMetrics,
+    CalibrationObservation,
+    ConfidenceCalibrator,
+    field_family_for_path,
+)
+from apd.profiles.corrections import (
+    ProfileCorrectionRequest,
+    ProfileCorrectionResult,
+    ProfileCorrectionService,
+)
 from apd.profiles.extractor import ExtractedCandidate, ExtractionResult, extract_batch_candidates
 from apd.profiles.normalizer import (
     NormalizedResult,
@@ -26,6 +40,8 @@ from apd.profiles.resolver import (
     CompanyDirectory,
     CompanyRecord,
     InMemoryCompanyDirectory,
+    PostgresCompanyDirectory,
+    resolve_batch_company_action,
     resolve_company_entity,
 )
 from apd.profiles.rules import (
@@ -42,8 +58,14 @@ from apd.profiles.scoring import fuse_and_arbitrate
 from apd.profiles.service import DefaultProfileService, InMemoryIRStore, IRLoader
 
 __all__ = [
+    "AdHocFieldExtractor",
+    "BucketStat",
+    "CalibratedScore",
+    "CalibrationMetrics",
+    "CalibrationObservation",
     "CompanyDirectory",
     "CompanyRecord",
+    "ConfidenceCalibrator",
     "DefaultProfileService",
     "ExtractedCandidate",
     "ExtractionResult",
@@ -51,15 +73,21 @@ __all__ = [
     "InMemoryCompanyDirectory",
     "InMemoryIRStore",
     "NormalizedResult",
+    "PostgresCompanyDirectory",
+    "ProfileCorrectionRequest",
+    "ProfileCorrectionResult",
+    "ProfileCorrectionService",
     "RuleEngineOutput",
     "SECTION10_CATEGORY_MAP",
     "Section10AvailabilityResult",
     "apply_static_rules",
+    "collect_ad_hoc_specs",
     "derive_cbp_importer_number",
     "derive_nonresident_importer",
     "derive_section10_availability",
     "derive_years_in_business",
     "extract_batch_candidates",
+    "field_family_for_path",
     "fuse_and_arbitrate",
     "is_city_spelling_typo",
     "mrz_check_digit",
@@ -78,6 +106,7 @@ __all__ = [
     "normalize_whitespace",
     "normalize_zip",
     "parse_mrz_yymmdd",
+    "resolve_batch_company_action",
     "resolve_company_entity",
     "strip_credential_tail",
 ]
