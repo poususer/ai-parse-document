@@ -35,12 +35,15 @@ from apd.parsing.classifier import (
 from apd.parsing.common import (
     ImagePreClassifier,
     OcrBackend,
+    ParsedOcrPage,
     build_table_html,
     detect_languages,
     filter_dl_back_return_address,
     normalize_bbox,
     normalize_rotation,
+    parse_and_verify_td3_mrz,
 )
+from apd.parsing.image_parser import SpecializedDecoder
 from apd.parsing.redaction import CredentialCleaner, CredentialIsolationError
 from apd.parsing.txt_parser import ParsedDocumentBody
 
@@ -244,6 +247,16 @@ def _extract_tables_from_plumber(
     return extracted, latest_state, counter
 
 
+def _normalize_compare_text(text: str) -> str:
+    return " ".join(text.split()).strip().lower()
+
+
+def _digits_signature(text: str) -> tuple[str, ...]:
+    import re
+
+    return tuple(re.findall(r"\d+(?:\.\d+)?", text))
+
+
 def parse_pdf_bytes(
     raw_bytes: bytes,
     request: ParseRequest,
@@ -251,6 +264,7 @@ def parse_pdf_bytes(
     cleaner: CredentialCleaner,
     ocr_backend: OcrBackend | None = None,
     image_pre_classifier: ImagePreClassifier | None = None,
+    specialized_decoder: SpecializedDecoder | None = None,
 ) -> ParsedDocumentBody:
     """Parse a PDF document into per-page ir.v1 records with bad-page isolation."""
     if not raw_bytes.lstrip().startswith(b"%PDF"):
@@ -371,12 +385,18 @@ def parse_pdf_bytes(
                 raw_plain = "\n".join(raw_plain_parts)
 
                 warnings: list[str] = []
-                if _is_garbled_text(raw_plain):
+                garbled_text = _is_garbled_text(raw_plain)
+                if garbled_text and ocr_backend is None:
                     raise RuntimeError("Garbled PDF text layer")
 
-                # Scanned / image-only PDF page handling.
-                if not raw_plain.strip() and image_blocks:
+                # Scanned / image-only / garbled-with-OCR PDF page handling.
+                if (not raw_plain.strip() and image_blocks) or (
+                    garbled_text and ocr_backend is not None
+                ):
+                    if garbled_text:
+                        warnings.append("GARBLED_TEXT_FALLBACK_TO_OCR")
                     rendered_png = fitz_page.get_pixmap(dpi=150).tobytes("png")
+                    pre_cls: PageClassificationResult | None = None
                     if image_pre_classifier is not None:
                         pre_cls = image_pre_classifier.classify(
                             rendered_png,
@@ -402,14 +422,49 @@ def parse_pdf_bytes(
                             )
                             continue
 
-                    if ocr_backend is None:
-                        raise RuntimeError("Scanned PDF page without text layer or OCR backend")
+                    category_hint = pre_cls.category if pre_cls is not None else None
+                    ocr_page: ParsedOcrPage | None = None
+                    if specialized_decoder is not None and category_hint in {
+                        DocumentCategory.PERSONAL_ID_PASSPORT,
+                        DocumentCategory.PERSONAL_ID_DL_BACK,
+                    }:
+                        try:
+                            ocr_page = specialized_decoder.decode(
+                                rendered_png,
+                                category=category_hint,
+                            )
+                        except Exception:
+                            ocr_page = None
+                        if (
+                            ocr_page is not None
+                            and category_hint == DocumentCategory.PERSONAL_ID_PASSPORT
+                        ):
+                            mrz_lines = [
+                                el.text.strip()
+                                for el in ocr_page.elements
+                                if len(el.text.strip()) == 44
+                            ]
+                            if len(mrz_lines) >= 2:
+                                mrz_chk = parse_and_verify_td3_mrz(mrz_lines[-2], mrz_lines[-1])
+                                if mrz_chk is None or not mrz_chk.valid_check_digits:
+                                    warnings.append("MRZ_CHECK_DIGIT_INVALID")
+                                    ocr_page = None
+                        if ocr_page is None:
+                            warnings.append(
+                                "MRZ_FALLBACK_TO_OCR"
+                                if category_hint == DocumentCategory.PERSONAL_ID_PASSPORT
+                                else "PDF417_FALLBACK_TO_OCR"
+                            )
 
-                    ocr_page = ocr_backend.extract_page(
-                        rendered_png,
-                        page=page_num,
-                        category_hint=None,
-                    )
+                    if ocr_page is None:
+                        if ocr_backend is None:
+                            raise RuntimeError("Scanned PDF page without text layer or OCR backend")
+
+                        ocr_page = ocr_backend.extract_page(
+                            rendered_png,
+                            page=page_num,
+                            category_hint=category_hint,
+                        )
                     warnings.extend(ocr_page.warnings)
                     ocr_items: list[
                         tuple[
@@ -442,7 +497,11 @@ def parse_pdf_bytes(
                             )
                         )
                     ocr_markdown = "\n".join(item[2] for item in ocr_items)
-                    cls_res = classify_page_text(ocr_markdown, media_type="application/pdf")
+                    cls_res = (
+                        pre_cls
+                        if pre_cls is not None and pre_cls.category is not None
+                        else classify_page_text(ocr_markdown, media_type="application/pdf")
+                    )
                     if cls_res.category == DocumentCategory.PERSONAL_ID_DL_BACK:
                         filtered_items = []
                         dl_filtered = False
@@ -499,7 +558,7 @@ def parse_pdf_bytes(
                             elements=ocr_elements,
                             tables=[],
                             duration_ms=max(0, int((time.perf_counter() - t0) * 1000)),
-                            warnings=warnings,
+                            warnings=list(dict.fromkeys(warnings)),
                         )
                     )
                     continue
@@ -586,6 +645,97 @@ def parse_pdf_bytes(
                             target="TEXT",
                         )
                     )
+
+                # Hybrid page OCR: when a page has both text and embedded raster images,
+                # run directional CPU OCR if an OCR backend is provided and merge with dedup.
+                if image_blocks and ocr_backend is not None:
+                    has_large_image = False
+                    for ib in image_blocks:
+                        ib_box = ib.get("bbox")
+                        if ib_box is not None and len(ib_box) == 4:
+                            norm_ib = normalize_bbox(
+                                (
+                                    float(ib_box[0]),
+                                    float(ib_box[1]),
+                                    float(ib_box[2]),
+                                    float(ib_box[3]),
+                                ),
+                                width,
+                                height,
+                            )
+                            if norm_ib is not None:
+                                area = (norm_ib[2] - norm_ib[0]) * (norm_ib[3] - norm_ib[1])
+                                if area >= 0.05:
+                                    has_large_image = True
+                                    break
+                    if has_large_image:
+                        rendered_png = fitz_page.get_pixmap(dpi=150).tobytes("png")
+                        skip_hybrid_ocr = False
+                        if image_pre_classifier is not None:
+                            pre_cls = image_pre_classifier.classify(
+                                rendered_png,
+                                source_ref=request.source_ref,
+                                page=page_num,
+                            )
+                            if (
+                                pre_cls is not None
+                                and pre_cls.category in VISUAL_EVIDENCE_CATEGORIES
+                            ):
+                                skip_hybrid_ocr = True
+                                warnings.append("HYBRID_IMAGE_VISUAL_SKIPPED")
+                        if not skip_hybrid_ocr:
+                            try:
+                                hybrid_ocr = ocr_backend.extract_page(
+                                    rendered_png,
+                                    page=page_num,
+                                    category_hint=None,
+                                )
+                                warnings.extend(hybrid_ocr.warnings)
+                                warnings.append("HYBRID_PAGE_OCR_MERGED")
+                                hybrid_redactions = 0
+                                existing_entries = [
+                                    (b, _normalize_compare_text(t), _digits_signature(t))
+                                    for b, _k, t, _tr, _mp in pending_entries
+                                ]
+                                for elem in hybrid_ocr.elements:
+                                    c_res = cleaner.clean_text(elem.text)
+                                    hybrid_redactions += c_res.redaction_count
+                                    c_txt = c_res.cleaned_text.strip()
+                                    if not c_txt:
+                                        continue
+                                    norm_c = _normalize_compare_text(c_txt)
+                                    c_digits = _digits_signature(c_txt)
+                                    duplicate = False
+                                    for ex_box, ex_norm, ex_digits in existing_entries:
+                                        if elem.bbox is not None and ex_box is not None:
+                                            overlap = max(
+                                                _bbox_overlap_ratio(elem.bbox, ex_box),
+                                                _bbox_overlap_ratio(ex_box, elem.bbox),
+                                            )
+                                            if overlap >= 0.50:
+                                                if norm_c == ex_norm:
+                                                    duplicate = True
+                                                    break
+                                                if c_digits and ex_digits and c_digits != ex_digits:
+                                                    warnings.append("HYBRID_OCR_NUMBER_CONFLICT")
+                                        elif norm_c == ex_norm:
+                                            duplicate = True
+                                            break
+                                    if not duplicate:
+                                        pending_entries.append(
+                                            (elem.bbox, elem.kind, c_txt, None, c_txt)
+                                        )
+                                if hybrid_redactions > 0:
+                                    redaction_events.append(
+                                        cleaner.build_event(
+                                            doc_id=request.doc_id,
+                                            redaction_count=hybrid_redactions,
+                                            page=page_num,
+                                            target="TEXT",
+                                        )
+                                    )
+                            except Exception:
+                                warnings.append("HYBRID_OCR_DEGRADED")
 
                 pending_entries.sort(
                     key=lambda item: (

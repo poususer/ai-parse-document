@@ -32,6 +32,7 @@ from apd.contracts import (
 )
 from apd.parsing.common import ImagePreClassifier, OcrBackend, build_table_html
 from apd.parsing.image_parser import SpecializedDecoder, parse_image_bytes
+from apd.parsing.office_parser import parse_docx_bytes, parse_xlsx_bytes
 from apd.parsing.pdf_parser import parse_pdf_bytes
 from apd.parsing.redaction import (
     CredentialCleaner,
@@ -198,6 +199,44 @@ def _preflight_allows_external(raw_bytes: bytes, media_type: str) -> bool:
         finally:
             if doc is not None:
                 doc.close()
+    if media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        import io
+
+        import docx
+
+        try:
+            doc_obj = docx.Document(io.BytesIO(raw_bytes))
+            for para in doc_obj.paragraphs:
+                if detect_credentials(para.text) > 0:
+                    return False
+            for tbl in doc_obj.tables:
+                for row in tbl.rows:
+                    for cell in row.cells:
+                        if detect_credentials(cell.text) > 0:
+                            return False
+            return True
+        except Exception:
+            return False
+    if media_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+        import io
+
+        import openpyxl  # type: ignore[import-untyped]
+
+        wb: Any = None
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False, read_only=True)
+            for name in wb.sheetnames:
+                ws = wb[name]
+                for row in ws.iter_rows(values_only=True):
+                    for cell_val in row:
+                        if cell_val is not None and detect_credentials(str(cell_val)) > 0:
+                            return False
+            return True
+        except Exception:
+            return False
+        finally:
+            if wb is not None:
+                wb.close()
     # Images or opaque binaries cannot exclude embedded credentials without OCR.
     return False
 
@@ -308,6 +347,7 @@ class LocalParserAdapter:
         external_adapter: ParserAdapter | None = None,
         cleaner: CredentialCleaner | None = None,
         audit_hook: AuditHook | None = None,
+        allow_external_fallback: bool = True,
     ) -> None:
         self._object_store = object_store
         self._ocr_backend = ocr_backend
@@ -316,6 +356,7 @@ class LocalParserAdapter:
         self._external_adapter = external_adapter
         self._cleaner = cleaner or CredentialCleaner()
         self._audit_hook = audit_hook
+        self._allow_external_fallback = allow_external_fallback
 
     def _emit_audit(self, payload: dict[str, Any]) -> None:
         if self._audit_hook is not None:
@@ -431,9 +472,21 @@ class LocalParserAdapter:
                     cleaned_ir.redaction_events, request.source_ref.sensitivity_level
                 )
                 return cleaned_ir
-            except ApdContractError:
-                # Fall back to local deterministic parsing if external upstream fails.
-                pass
+            except ApdContractError as exc:
+                if exc.code == ErrorCode.POLICY_SENSITIVE_EXTERNAL_PARSE:
+                    raise
+                if not self._allow_external_fallback:
+                    raise
+                # Business track: fall back to local deterministic parsing on upstream failure.
+                self._emit_audit(
+                    {
+                        "action": "EXTERNAL_FALLBACK_TO_LOCAL",
+                        "doc_id": request.doc_id,
+                        "task_id": request.task_id,
+                        "reason_code": exc.code.value,
+                        "parser_version": request.parser_version,
+                    }
+                )
 
         body: ParsedDocumentBody
         if media_type == "text/plain":
@@ -445,6 +498,7 @@ class LocalParserAdapter:
                 cleaner=self._cleaner,
                 ocr_backend=self._ocr_backend,
                 image_pre_classifier=self._image_pre_classifier,
+                specialized_decoder=self._specialized_decoder,
             )
         elif media_type in {"image/png", "image/jpeg", "image/jpg"}:
             body = parse_image_bytes(
@@ -455,10 +509,20 @@ class LocalParserAdapter:
                 image_pre_classifier=self._image_pre_classifier,
                 specialized_decoder=self._specialized_decoder,
             )
+        elif (
+            media_type
+            == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ):
+            body = parse_docx_bytes(raw_bytes, request, cleaner=self._cleaner)
+        elif (
+            media_type
+            == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ):
+            body = parse_xlsx_bytes(raw_bytes, request, cleaner=self._cleaner)
         else:
             raise ApdContractError(
                 ErrorCode.UPLOAD_FORMAT,
-                f"Unsupported media_type for Wave 1 parser: {media_type!r}",
+                f"Unsupported media_type for parser: {media_type!r}",
                 errors=[
                     ErrorItem(
                         scope=ErrorScope.DOCUMENT,

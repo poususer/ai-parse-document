@@ -13,7 +13,9 @@ from apd.parsing.classifier import PageClassificationResult
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _DL_RETURN_ADDR_RE = re.compile(
-    r"(?im)^.*(?:if\s+found\s*,?\s*return\s+to|return\s+to\s*:|harrisburg\s*,?\s*pa|p\.?o\.?\s*box\s+\d+).*$"
+    r"(?im)^.*(?:if\s+found\s*,?\s*return\s+to|return\s+to\s*:|return\s+address\s*:|"
+    r"mail\s+to\s*:|undeliverable|penndot|dmv\s+return|"
+    r"harrisburg\s*,?\s*pa|p\.?o\.?\s*box\s+\d+).*$"
 )
 
 

@@ -215,6 +215,17 @@ def parse_image_bytes(
             ocr_page = specialized_decoder.decode(upright_png, category=category_hint)
         except Exception:
             ocr_page = None
+        if ocr_page is not None and category_hint == DocumentCategory.PERSONAL_ID_PASSPORT:
+            mrz_lines = [
+                el.text.strip()
+                for el in ocr_page.elements
+                if len(el.text.strip()) == 44
+            ]
+            if len(mrz_lines) >= 2:
+                mrz_check = parse_and_verify_td3_mrz(mrz_lines[-2], mrz_lines[-1])
+                if mrz_check is None or not mrz_check.valid_check_digits:
+                    warnings.append("MRZ_CHECK_DIGIT_INVALID")
+                    ocr_page = None
         if ocr_page is None:
             fallback_warn = (
                 "MRZ_FALLBACK_TO_OCR"
