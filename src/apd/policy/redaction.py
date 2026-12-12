@@ -9,26 +9,36 @@ from apd.contracts import ContractModel, CredentialRedactionEvent, OpaqueId
 
 REDACTION_RULE_VERSION = "redact.v1"
 
+_REDACTED_PLACEHOLDER_GUARD = (
+    r"(?!\[REDACTED(?:_CREDENTIAL)?\]|\[ISOLATED_CREDENTIAL_SEGMENT\])"
+)
+
 # Patterns for credential / secret detection (never store or echo matched text/hashes).
 # Tuples of (compiled_pattern, replacement_template).
 _CREDENTIAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Delimited password after email/username, e.g. user@example.com----secret----
     (
-        re.compile(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})[-:=|]{2,}[^\s]{3,}"),
+        re.compile(
+            rf"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}})[-:=|]{{2,}}"
+            rf"{_REDACTED_PLACEHOLDER_GUARD}[^\s]{{3,}}"
+        ),
         r"\1[REDACTED_CREDENTIAL]",
     ),
     # Explicit key-value secret/password/token assignments
     (
         re.compile(
-            r"\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)"
-            r"\s*[:=]\s*\S+",
+            rf"\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)"
+            rf"\s*[:=]\s*{_REDACTED_PLACEHOLDER_GUARD}\S+",
             re.IGNORECASE,
         ),
         "[REDACTED_CREDENTIAL]",
     ),
     # Bearer tokens
     (
-        re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{12,}=*", re.IGNORECASE),
+        re.compile(
+            rf"\bBearer\s+{_REDACTED_PLACEHOLDER_GUARD}[A-Za-z0-9\-._~+/]{{12,}}=*",
+            re.IGNORECASE,
+        ),
         "[REDACTED_CREDENTIAL]",
     ),
     # Common cloud / LLM / Git token prefixes

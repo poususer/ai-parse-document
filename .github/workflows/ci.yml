@@ -1,0 +1,273 @@
+name: Wave 1 CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reject tracked sensitive files
+        shell: bash
+        run: |
+          set -euo pipefail
+          BAD_FILES=$(git ls-files | grep -E '(^|/)\.env($|\.)|\.(pem|key|p12|pfx)$' | grep -vE '(^|/)\.env\.example$' || true)
+          if [ -n "$BAD_FILES" ]; then
+            echo "Blocked sensitive tracked files:"
+            echo "$BAD_FILES"
+            exit 1
+          fi
+
+      - name: Run Gitleaks secret scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v gitleaks >/dev/null 2>&1; then
+            GITLEAKS_VERSION="8.21.2"
+            curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+            tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+            sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+            rm -f /tmp/gitleaks.tar.gz
+          fi
+          gitleaks dir . --redact --no-banner
+
+  lint-typecheck-build:
+    name: Lint, Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install locked dependencies and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.lock
+          python -m pip install --no-deps -e .
+
+      - name: Run mypy
+        run: python -m mypy src
+
+      - name: Run ruff
+        run: python -m ruff check src tests
+
+      - name: Build distribution packages
+        run: python -m build --no-isolation
+
+      - name: Verify build excludes docs and blank PDF fixture
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib, tarfile, zipfile
+          dist_dir = pathlib.Path("dist")
+          whls = list(dist_dir.glob("*.whl"))
+          tgzs = list(dist_dir.glob("*.tar.gz"))
+          assert whls and tgzs, "Missing wheel or sdist in dist/"
+          for whl in whls:
+              with zipfile.ZipFile(whl) as zf:
+                  bad = [n for n in zf.namelist() if n.startswith("docs/") or "Customs_Bond" in n]
+                  assert not bad, f"Unexpected fixture/docs in wheel {whl}: {bad}"
+          for tgz in tgzs:
+              with tarfile.open(tgz) as tf:
+                  bad = [n for n in tf.getnames() if "/docs/" in n or n.startswith("docs/") or "Customs_Bond" in n]
+                  assert not bad, f"Unexpected fixture/docs in sdist {tgz}: {bad}"
+          print("Distribution archives verified clean:", len(whls), "whl,", len(tgzs), "tar.gz")
+          PY
+
+  smoke-and-test:
+    name: Smoke 166 & Full Test Suite
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install locked dependencies and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.lock
+          python -m pip install --no-deps -e .
+
+      - name: Mount controlled read-only blank PDF fixture (trusted job only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FIXTURE_DIR="${RUNNER_TEMP}/apd-fixtures"
+          mkdir -p "${FIXTURE_DIR}"
+          TARGET_PDF="${FIXTURE_DIR}/Customs_Bond_Client_Application_Fillable空白表格.pdf"
+          cp "docs/Customs_Bond_Client_Application_Fillable空白表格.pdf" "${TARGET_PDF}"
+          chmod 444 "${TARGET_PDF}"
+          EXPECTED_SHA="6ea7c967fe7a1ce708d9ab653605d1482e5ed172b9dc49cc04839f7d3a4f0298"
+          ACTUAL_SHA=$(sha256sum "${TARGET_PDF}" | awk '{print $1}')
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "Blank PDF SHA-256 mismatch: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
+            exit 1
+          fi
+          echo "APD_BLANK_PDF=${TARGET_PDF}" >> "${GITHUB_ENV}"
+
+      - name: Run 166-field smoke tests (non-zero passed, zero skipped)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SMOKE_XML="${RUNNER_TEMP}/smoke-junit.xml"
+          python -m pytest -q tests/smoke/test_customs_bond_166.py --junitxml="${SMOKE_XML}"
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          root = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "smoke-junit.xml")).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          assert total > 0, "Smoke test suite collected 0 tests"
+          assert skipped == 0, f"Smoke test suite had {skipped} skipped tests"
+          assert failures == 0 and errors == 0, f"Smoke failures={failures}, errors={errors}"
+          print(f"Smoke suite verified: {total} passed, 0 skipped")
+          PY
+
+      - name: Run full Wave 1 pytest suite (zero skipped)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FULL_XML="${RUNNER_TEMP}/full-junit.xml"
+          python -m pytest -q --junitxml="${FULL_XML}"
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          root = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "full-junit.xml")).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          assert total > 0, "Full test suite collected 0 tests"
+          assert skipped == 0, f"Full test suite had {skipped} skipped tests"
+          assert failures == 0 and errors == 0, f"Full suite failures={failures}, errors={errors}"
+          print(f"Full pytest suite verified: {total} passed, 0 skipped")
+          PY
+
+      - name: Verify local quality & evaluation report generation (zero network/LLM)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, pathlib
+          from datetime import date
+          from apd.contracts import (
+              AlertLevel, CompanyResolution, EvalDatasetRef, EvalDatasetStatus,
+              EvalRequest, EvalSplit, FillFieldPlan, FillPlan, GateMode, GateStatus,
+              IRRef, ParseRoute, ProvenanceInput, RenderCheck, RenderFieldResult,
+              RenderResult, RenderStatus, ResolutionMethod, SensitivityLevel,
+              TaskContext, TaskKind, ValueSourceTier, EvidenceRef,
+          )
+          from apd.evaluation import (
+              EvalSampleSpec, FrozenEvalDataset, LocalEvaluationService, ParserSampleOutcome,
+          )
+
+          plan = FillPlan(
+              template_id="tpl-ci", template_key="customs-bond", template_version_no=1,
+              base_profile_version_id="pv-ci", company_id="comp-ci",
+              as_of_date=date(2026, 5, 15), rule_version="rules@ci",
+              fields=[
+                  FillFieldPlan(
+                      field_id="b001", required=True,
+                      inputs=[ProvenanceInput(position=1, field_path="company.legal_name")],
+                      value_source_tier=ValueSourceTier.DOCUMENT_EXTRACTED,
+                      output_value="SYNTHETIC CI LLC", confidence_score=0.95,
+                      alert_level=AlertLevel.GREEN,
+                      evidence=[EvidenceRef(doc_id="doc-ci", page=1, evidence_snippet="SYNTHETIC CI LLC")],
+                  )
+              ],
+          )
+          render = RenderResult(
+              template_id="tpl-ci",
+              field_results=[
+                  RenderFieldResult(
+                      field_id="b001", value_source_tier=ValueSourceTier.DOCUMENT_EXTRACTED,
+                      output_value="SYNTHETIC CI LLC", confidence_score=0.95,
+                      alert_level=AlertLevel.GREEN, render_status=RenderStatus.VERIFIED,
+                      ap_present=True, glyph_coverage_ok=True, clipped=False,
+                      pixel_diff_detected=True,
+                  )
+              ],
+              render_check=RenderCheck(page_count=1, verified_count=1, blank_count=0, failed_count=0),
+          )
+          ir_ref = IRRef(
+              doc_id="doc-ci", parse_task_id="pt-1", artifact_id="art-1",
+              ir_object_id="obj-1", ir_hash="a" * 64, parser_version="local-cpu@1",
+              route=ParseRoute.LOCAL, sensitivity_level=SensitivityLevel.SENSITIVE,
+          )
+          ds = FrozenEvalDataset(
+              dataset_id="ds-ci", version="1", split=EvalSplit.VALIDATION,
+              sensitivity_level=SensitivityLevel.SENSITIVE, manifest_hash="b" * 64,
+              samples=[EvalSampleSpec(sample_id="s1", doc_id="doc-ci", sensitivity_level=SensitivityLevel.SENSITIVE)],
+          )
+          svc = LocalEvaluationService(
+              datasets={"ds-ci": ds},
+              parser_runner=lambda sample, pv, req: ParserSampleOutcome(sample_id=sample.sample_id, succeeded=True),
+          )
+          quality = svc.verify(plan, render, TaskContext(resolution=CompanyResolution(method=ResolutionMethod.EIN)), [ir_ref])
+          eval_report = svc.run(
+              EvalRequest(
+                  eval_kind=TaskKind.PARSER_EVAL,
+                  dataset=EvalDatasetRef(
+                      dataset_id="ds-ci", version="1", split=EvalSplit.VALIDATION,
+                      sensitivity_level=SensitivityLevel.SENSITIVE,
+                      status=EvalDatasetStatus.FROZEN, manifest_hash="b" * 64,
+                  ),
+                  parser_versions=["local-cpu@1"],
+                  gate_mode=GateMode.REPORT_ONLY,
+              )
+          )
+          out_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "reports"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / "task_quality.json").write_text(quality.model_dump_json(), encoding="utf-8")
+          (out_dir / "eval_report.json").write_text(eval_report.model_dump_json(), encoding="utf-8")
+          q_data = json.loads((out_dir / "task_quality.json").read_text(encoding="utf-8"))
+          e_data = json.loads((out_dir / "eval_report.json").read_text(encoding="utf-8"))
+          assert q_data["task_trust_score"] == 0.95
+          assert e_data["gate_status"] == GateStatus.REPORT_ONLY.value
+          print("Quality & Eval reports generated cleanly:", q_data["task_trust_score"], e_data["gate_status"])
+          PY
+
+      - name: Verify controlled blank PDF hash remained immutable
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_SHA="6ea7c967fe7a1ce708d9ab653605d1482e5ed172b9dc49cc04839f7d3a4f0298"
+          ACTUAL_SHA=$(sha256sum "${APD_BLANK_PDF}" | awk '{print $1}')
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+          REPO_SHA=$(sha256sum "docs/Customs_Bond_Client_Application_Fillable空白表格.pdf" | awk '{print $1}')
+          test "${REPO_SHA}" = "${EXPECTED_SHA}"
