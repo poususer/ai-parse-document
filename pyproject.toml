@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=70.0", "wheel>=0.43"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apd"
+version = "0.1.0"
+description = "AI Parse Document (v1.1) - Wave 1 core contracts and local PDF pipeline"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.9,<3",
+    "pypdf>=5.0,<7",
+    "pymupdf>=1.24,<2",
+    "pdfplumber>=0.11,<1",
+    "pillow>=10.4,<13",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3,<10",
+    "mypy>=1.11,<2",
+    "ruff>=0.6,<1",
+    "build>=1.2,<2",
+    "setuptools>=70.0",
+    "wheel>=0.43",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "wave2: Wave 2 service integration tests",
+    "wave3: Wave 3 governance integration tests",
+]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+packages = ["apd"]
+warn_unused_configs = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["apd", "tests"]
