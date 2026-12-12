@@ -39,6 +39,8 @@ class EvalSampleSpec(ContractModel):
     gold_fields: dict[str, Any] = Field(default_factory=dict)
     gold_tiers: dict[str, ValueSourceTier] = Field(default_factory=dict)
     gold_required_evidence: dict[str, list[tuple[str, int]]] = Field(default_factory=dict)
+    allowed_evidence: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    pdf_fields: dict[str, str] = Field(default_factory=dict)
     gold_transcript: str | None = None
     template_id: OpaqueId | None = None
     batch_id: OpaqueId | None = None

@@ -14,17 +14,48 @@ from apd.contracts import (
     CurrencyCode,
     ErrorCode,
     EvalCoverage,
+    EvidenceRef,
     GateStatus,
     LlmEvalItem,
+    MaskingMode,
     MetricValue,
     ModelPurpose,
+    ModelRequest,
+    ModelResult,
     MoneyDecimal,
     OpaqueId,
+    ParseIR,
     ParserEvalItem,
     Score01,
+    SensitivityLevel,
     ValueSourceTier,
 )
+from apd.evaluation.checks import (
+    parse_iso_date,
+    verify_aba_routing_check_digit,
+    verify_cbp_importer_number,
+    verify_ein_format,
+    verify_email_format,
+    verify_ssn_format,
+    verify_zip_format,
+)
 from apd.evaluation.dataset import EvalSampleSpec
+from apd.policy import scan_credentials
+from apd.profiles.normalizer import (
+    normalize_city,
+    normalize_country,
+    normalize_date_str,
+    normalize_ein,
+    normalize_email,
+    normalize_entity_type,
+    normalize_legal_name_for_match,
+    normalize_person_name,
+    normalize_phone,
+    normalize_state,
+    normalize_street,
+    normalize_whitespace,
+    normalize_zip,
+)
 
 
 class ParserSampleOutcome(ContractModel):
@@ -106,7 +137,51 @@ def not_enabled_metric(reason: str = "WAVE1_NOT_ENABLED") -> MetricValue:
 def _normalize_scalar(value: Any) -> str:
     if value is None:
         return ""
-    return " ".join(str(value).strip().split()).casefold()
+    return normalize_whitespace(str(value)).casefold()
+
+
+def normalize_field_for_eval(field_path: str, value: Any) -> str:
+    """Normalize a field value using production normalizer rules for fair comparison."""
+    if value is None:
+        return ""
+    raw = str(value)
+    path = field_path.lower()
+    if path == "company.ein":
+        res = normalize_ein(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path.endswith((".state", "registration_state")):
+        res = normalize_state(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path.endswith((".country", "registration_country")):
+        res = normalize_country(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path.endswith((".zip", ".postal_code")):
+        res = normalize_zip(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path == "company.entity_type":
+        res = normalize_entity_type(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path.endswith(".email"):
+        res = normalize_email(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path.endswith(".phone"):
+        res = normalize_phone(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path.endswith(("date", ".dob", ".date_of_birth", "expiry", "expiration")):
+        res = normalize_date_str(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path == "company.legal_name":
+        return normalize_legal_name_for_match(raw)
+    if path.endswith(".city"):
+        res = normalize_city(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path.endswith((".street", ".line1", ".street_address")):
+        res = normalize_street(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    if path.startswith("people.") and path.endswith(".name"):
+        res = normalize_person_name(raw)
+        return (res.normalized_value or _normalize_scalar(raw)).casefold()
+    return _normalize_scalar(raw)
 
 
 def _levenshtein(seq_a: Sequence[str] | str, seq_b: Sequence[str] | str) -> int:
@@ -418,7 +493,10 @@ def aggregate_llm_metrics(
                     if has_key and pred_val == gold_val:
                         exact_num += 1
                         s_exact_n += 1
-                    if has_key and _normalize_scalar(pred_val) == _normalize_scalar(gold_val):
+                    if has_key and (
+                        normalize_field_for_eval(key, pred_val)
+                        == normalize_field_for_eval(key, gold_val)
+                    ):
                         norm_num += 1
                         s_norm_n += 1
 
@@ -489,13 +567,214 @@ def aggregate_llm_metrics(
     return item, coverage
 
 
+def _ir_contains_snippet(ir_doc: ParseIR, page_num: int, snippet: str | None) -> bool:
+    for page in ir_doc.pages:
+        if page.page != page_num:
+            continue
+        if snippet is None or not snippet.strip():
+            return True
+        norm_snippet = _normalize_scalar(snippet)
+        if norm_snippet in _normalize_scalar(page.markdown):
+            return True
+        for elem in page.elements:
+            if norm_snippet in _normalize_scalar(elem.text):
+                return True
+        for table in page.tables:
+            for cell in table.cells:
+                if norm_snippet in _normalize_scalar(cell.text):
+                    return True
+        return False
+    return False
+
+
+def evaluate_llm_prediction_against_sample(
+    *,
+    sample: EvalSampleSpec,
+    predictions: dict[str, Any],
+    evidence_by_path: dict[str, list[EvidenceRef]],
+    ir_by_doc_id: dict[str, ParseIR] | None = None,
+) -> tuple[dict[str, bool], dict[str, bool]]:
+    """Compute evidence_supported (for hallucination) and grounding_hits (for citation accuracy)."""
+    evidence_supported: dict[str, bool] = {}
+    grounding_hits: dict[str, bool] = {}
+    ir_map = ir_by_doc_id or {}
+
+    for path, pred_val in predictions.items():
+        if pred_val is None:
+            continue
+        ev_list = evidence_by_path.get(path, [])
+        if not ev_list:
+            evidence_supported[path] = False
+            grounding_hits[path] = False
+            continue
+
+        supported = True
+        if ir_map:
+            supported = any(
+                (ev.doc_id in ir_map)
+                and _ir_contains_snippet(ir_map[ev.doc_id], ev.page, ev.evidence_snippet)
+                for ev in ev_list
+            )
+        evidence_supported[path] = supported
+
+        req_locs = sample.gold_required_evidence.get(path, [])
+        allowed_locs = sample.allowed_evidence.get(path, [])
+        if req_locs:
+            cited_pairs = {(ev.doc_id, ev.page) for ev in ev_list}
+            req_hit = all((doc_id, page) in cited_pairs for doc_id, page in req_locs)
+            grounding_hits[path] = supported and req_hit
+        elif allowed_locs:
+            hit = False
+            for ev in ev_list:
+                for allowed in allowed_locs:
+                    a_doc = str(allowed.get("doc_id", ""))
+                    a_page = int(allowed.get("page", 0))
+                    a_snip = allowed.get("snippet")
+                    if ev.doc_id == a_doc and ev.page == a_page and (
+                        a_snip is None
+                        or (
+                            ev.evidence_snippet is not None
+                            and _normalize_scalar(str(a_snip))
+                            in _normalize_scalar(ev.evidence_snippet)
+                        )
+                    ):
+                        hit = True
+                        break
+                if hit:
+                    break
+            grounding_hits[path] = supported and hit
+        else:
+            grounding_hits[path] = supported
+
+    return evidence_supported, grounding_hits
+
+
+def compute_online_rule_breakdown(
+    request: ModelRequest,
+    result: ModelResult,
+    *,
+    ir_by_doc_id: dict[str, ParseIR] | None = None,
+) -> dict[str, float]:
+    """Compute Layer 1 deterministic sub-scores (input, schema, type, logic, evidence)."""
+    if result.error_code is not None:
+        return {
+            "input_integrity": 0.0,
+            "schema_validity": 0.0,
+            "type_format": 0.0,
+            "cross_field_logic": 0.0,
+            "evidence_grounding": 0.0,
+        }
+
+    # 1. Input integrity
+    input_ok = True
+    if (
+        request.sensitivity_level == SensitivityLevel.SENSITIVE
+        and request.allow_external_egress
+        and request.masking_mode != MaskingMode.PII_MASKED
+    ):
+        input_ok = False
+    if not request.source_refs or not request.output_schema:
+        input_ok = False
+    input_integrity = 1.0 if input_ok else 0.0
+
+    # 2. Schema validity
+    schema_checks: list[bool] = []
+    if result.purpose == ModelPurpose.EXTRACT:
+        for cand in result.candidates:
+            has_cred = cand.value is not None and scan_credentials(str(cand.value)).has_credentials
+            if cand.value_source_tier == ValueSourceTier.DOCUMENT_EXTRACTED:
+                schema_checks.append(
+                    cand.value is not None and bool(cand.evidence) and not has_cred
+                )
+            else:
+                schema_checks.append(cand.value is None and bool(cand.reason))
+    else:
+        schema_checks.append(bool(result.structured_output))
+    schema_validity = (
+        sum(1.0 for ok in schema_checks if ok) / len(schema_checks) if schema_checks else 1.0
+    )
+
+    # 3. Type & format validity
+    type_checks: list[bool] = []
+    for cand in result.candidates:
+        if cand.value is None:
+            continue
+        val_str = str(cand.value).strip()
+        p = cand.field_path
+        if p == "company.ein":
+            type_checks.append(verify_ein_format(val_str))
+        elif p == "importer.cbp_number":
+            type_checks.append(verify_cbp_importer_number(val_str))
+        elif p.endswith(".ssn"):
+            type_checks.append(verify_ssn_format(val_str))
+        elif p.endswith((".zip", ".postal_code")):
+            type_checks.append(verify_zip_format(val_str))
+        elif p.endswith(".email"):
+            type_checks.append(verify_email_format(val_str))
+        elif p.endswith(("aba_routing", "routing_number")):
+            type_checks.append(verify_aba_routing_check_digit(val_str))
+        elif p in ("company.formation_date",) or p.endswith((".dob", ".date_of_birth")):
+            type_checks.append(parse_iso_date(val_str) is not None)
+        else:
+            type_checks.append(bool(val_str))
+    type_format = sum(1.0 for ok in type_checks if ok) / len(type_checks) if type_checks else 1.0
+
+    # 4. Cross-field logic
+    logic_checks: list[bool] = []
+    values_by_path: dict[str, Any] = {
+        c.field_path: c.value for c in result.candidates if c.value is not None
+    }
+    if "company.formation_date" in values_by_path and "company.years_in_business" in values_by_path:
+        fdate = parse_iso_date(str(values_by_path["company.formation_date"]))
+        logic_checks.append(fdate is not None)
+    if "company.ein" in values_by_path and "importer.cbp_number" in values_by_path:
+        ein_clean = str(values_by_path["company.ein"]).replace("-", "").strip()
+        cbp_clean = str(values_by_path["importer.cbp_number"]).replace("-", "").strip()
+        logic_checks.append(cbp_clean.startswith(ein_clean))
+    cross_field_logic = (
+        sum(1.0 for ok in logic_checks if ok) / len(logic_checks) if logic_checks else 1.0
+    )
+
+    # 5. Evidence grounding
+    ir_map = ir_by_doc_id or {}
+    ev_checks: list[bool] = []
+    for cand in result.candidates:
+        if cand.value_source_tier != ValueSourceTier.DOCUMENT_EXTRACTED:
+            continue
+        if not cand.evidence:
+            ev_checks.append(False)
+            continue
+        if ir_map:
+            ev_checks.append(
+                any(
+                    ev.doc_id in ir_map
+                    and _ir_contains_snippet(ir_map[ev.doc_id], ev.page, ev.evidence_snippet)
+                    for ev in cand.evidence
+                )
+            )
+        else:
+            ev_checks.append(all(ev.page >= 1 and bool(ev.doc_id) for ev in cand.evidence))
+    evidence_grounding = sum(1.0 for ok in ev_checks if ok) / len(ev_checks) if ev_checks else 1.0
+
+    return {
+        "input_integrity": round(input_integrity, 5),
+        "schema_validity": round(schema_validity, 5),
+        "type_format": round(type_format, 5),
+        "cross_field_logic": round(cross_field_logic, 5),
+        "evidence_grounding": round(evidence_grounding, 5),
+    }
+
+
 __all__ = [
     "LlmSampleOutcome",
     "ParserSampleOutcome",
     "aggregate_llm_metrics",
     "aggregate_parser_metrics",
     "compute_llm_total_score",
+    "compute_online_rule_breakdown",
     "compute_rule_score",
+    "evaluate_llm_prediction_against_sample",
     "make_rational_metric",
+    "normalize_field_for_eval",
     "not_enabled_metric",
 ]
