@@ -1,4 +1,4 @@
-name: Wave 2 CI
+name: Wave 3 CI
 
 on:
   push:
@@ -148,6 +148,35 @@ jobs:
           docker compose up -d --build --wait
           docker compose ps
 
+      - name: Verify live API healthz and 58 OpenAPI routes (Wave 2 57-route subset)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, urllib.request
+          from apd.contracts import API_V1_ROUTES, SORT_WHITELISTS, WAVE2_API_ROUTES, WAVE2_SORT_WHITELISTS
+          with urllib.request.urlopen("http://127.0.0.1:18100/healthz", timeout=10) as resp:
+              assert resp.status == 200
+              assert json.loads(resp.read().decode("utf-8"))["status"] == "ok"
+          with urllib.request.urlopen("http://127.0.0.1:18100/openapi.json", timeout=10) as resp:
+              assert resp.status == 200
+              schema = json.loads(resp.read().decode("utf-8"))
+          mounted = {
+              (m.upper(), path.removeprefix("/api/v1"))
+              for path, methods in schema["paths"].items()
+              if path.startswith("/api/v1/")
+              for m in methods
+              if m.upper() in {"GET", "POST", "PUT", "PATCH", "DELETE"}
+          }
+          expected_58 = {(r.method, r.path) for r in API_V1_ROUTES}
+          expected_57 = {(r.method, r.path) for r in WAVE2_API_ROUTES}
+          assert len(expected_58) == 58 and len(expected_57) == 57
+          assert expected_57.issubset(mounted)
+          assert mounted == expected_58
+          assert len(SORT_WHITELISTS) == 18 and len(WAVE2_SORT_WHITELISTS) == 17
+          print("Live API verified: /healthz ok, 58 routes mounted, 57 Wave 2 subset ok")
+          PY
+
       - name: Run Wave 2 three-store integration tests (zero skipped)
         shell: bash
         run: |
@@ -166,6 +195,26 @@ jobs:
           assert skipped == 0, f"Wave 2 integration suite had {skipped} skipped tests"
           assert failures == 0 and errors == 0, f"Wave 2 failures={failures}, errors={errors}"
           print(f"Wave 2 integration suite verified: {total} passed, 0 skipped")
+          PY
+
+      - name: Run Wave 3 three-store integration tests (zero skipped)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WAVE3_XML="${RUNNER_TEMP}/wave3-junit.xml"
+          python -m pytest -q tests/integration -m wave3 --junitxml="${WAVE3_XML}"
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          root = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "wave3-junit.xml")).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          assert total > 0, "Wave 3 integration suite collected 0 tests"
+          assert skipped == 0, f"Wave 3 integration suite had {skipped} skipped tests"
+          assert failures == 0 and errors == 0, f"Wave 3 failures={failures}, errors={errors}"
+          print(f"Wave 3 integration suite verified: {total} passed, 0 skipped")
           PY
 
       - name: Run 166-field smoke tests (non-zero passed, zero skipped)
@@ -188,7 +237,7 @@ jobs:
           print(f"Smoke suite verified: {total} passed, 0 skipped")
           PY
 
-      - name: Run full Wave 1 pytest suite (zero skipped)
+      - name: Run full Wave 1/2/3 pytest suite (zero skipped)
         shell: bash
         run: |
           set -euo pipefail
@@ -302,7 +351,7 @@ jobs:
           REPO_SHA=$(sha256sum "docs/Customs_Bond_Client_Application_Fillable空白表格.pdf" | awk '{print $1}')
           test "${REPO_SHA}" = "${EXPECTED_SHA}"
 
-      - name: Tear down Wave 2 Compose stack
+      - name: Tear down Wave 3 Compose stack
         if: always()
         shell: bash
         run: docker compose down -v --remove-orphans

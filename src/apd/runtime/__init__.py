@@ -1,4 +1,4 @@
-"""Wave 2 single-host runtime entrypoints for API, workers, and egress proxies."""
+"""Wave 2/3 single-host runtime entrypoints for API, workers, and egress proxies."""
 
 from apd.runtime.celery_app import (
     EVAL_QUEUE,

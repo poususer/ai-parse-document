@@ -1,10 +1,11 @@
-"""Shared dependency container wiring all Wave 2 services, stores, and runners."""
+"""Shared dependency container wiring all Wave 2/3 services, stores, and runners."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from celery import Celery  # type: ignore[import-untyped]
@@ -20,17 +21,21 @@ from apd.auth import (
     get_auth_settings,
 )
 from apd.contracts import (
+    DeploymentVersionRef,
     ModelGateway,
     ParserAdapter,
     RoleCode,
     TaskEvent,
     TaskSnapshot,
 )
+from apd.dashboard import DashboardContainer
 from apd.evaluation import EvaluationContainer, LlmEvalRunner, ParserEvalRunner
+from apd.feedback import LocalFeedbackService, PostgresFeedbackRepository
 from apd.filling import FillingService, FillTaskRunner
 from apd.gateway import (
     GovernedModelGateway,
     HttpModelTransport,
+    ModelTransport,
     PostgresModelCallRecorder,
     PostgresPromptRegistry,
 )
@@ -39,12 +44,14 @@ from apd.maintenance import BackpressureController, OrphanCleanupService
 from apd.parsing import LocalParserAdapter, ProxyExternalParserAdapter
 from apd.pdf import LocalPdfEngine
 from apd.policy import PiiMasker, RedisEncryptedMaskStore
+from apd.quality import LocalQualityGateService
 from apd.runtime.celery_app import (
     build_celery_app,
     normalize_broker_queue,
     task_name_for_queue,
 )
 from apd.runtime.config import RuntimeSettings, get_runtime_settings
+from apd.shadow import LocalShadowEvalService
 from apd.storage import (
     AuditLogRepository,
     MinioObjectStore,
@@ -89,6 +96,11 @@ class RuntimeContainer:
     template_service: TemplateService
     filling_service: FillingService
     evaluation_container: EvaluationContainer
+    dashboard_container: DashboardContainer
+    shadow_eval_service: LocalShadowEvalService
+    quality_gate_service: LocalQualityGateService
+    feedback_repository: PostgresFeedbackRepository
+    feedback_service: LocalFeedbackService
     cleanup_service: OrphanCleanupService
     backpressure: BackpressureController
     owns_resources: bool = True
@@ -217,6 +229,16 @@ class RuntimeContainer:
             outbox_dispatcher=outbox_dispatcher,
             external_parser_versions=r_cfg.parsed_external_parser_versions(),
         )
+        dashboard_container = DashboardContainer.build(
+            session_factory=session_factory,
+            auth_container=auth_container,
+            object_store=object_store,
+        )
+        shadow_eval_service = LocalShadowEvalService(
+            default_iou_threshold=r_cfg.shadow_iou_threshold,
+        )
+        feedback_repository = PostgresFeedbackRepository(session_factory)
+        feedback_service = LocalFeedbackService(postgres_repo=feedback_repository)
         cleanup_service = OrphanCleanupService(
             engine=db_engine,
             session_factory=session_factory,
@@ -227,7 +249,7 @@ class RuntimeContainer:
         )
         backpressure = BackpressureController(redis_client=r_client)
 
-        return cls(
+        container = cls(
             runtime_settings=r_cfg,
             storage_settings=s_cfg,
             auth_settings=a_cfg,
@@ -249,10 +271,22 @@ class RuntimeContainer:
             template_service=template_service,
             filling_service=filling_service,
             evaluation_container=evaluation_container,
+            dashboard_container=dashboard_container,
+            shadow_eval_service=shadow_eval_service,
+            quality_gate_service=LocalQualityGateService(
+                judge_model_alias=r_cfg.judge_model_alias,
+                judge_prompt_version=r_cfg.judge_prompt_version,
+            ),
+            feedback_repository=feedback_repository,
+            feedback_service=feedback_service,
             cleanup_service=cleanup_service,
             backpressure=backpressure,
             owns_resources=owns_resources,
         )
+        container.quality_gate_service = container.build_quality_gate_service(
+            model_gateway=container.build_model_gateway(is_external_provider=True),
+        )
+        return container
 
     def bootstrap(self, *, ensure_buckets: bool | None = None) -> None:
         """Idempotently initialize buckets, RBAC roles, baseline rules, prompts, and dev users."""
@@ -346,7 +380,12 @@ class RuntimeContainer:
                 )
             )
 
-    def build_model_gateway(self, *, is_external_provider: bool = True) -> ModelGateway:
+    def build_model_gateway(
+        self,
+        *,
+        is_external_provider: bool = True,
+        transport: ModelTransport | None = None,
+    ) -> ModelGateway:
         """Build a GovernedModelGateway wired to model-gateway HTTP proxy and Redis masks."""
         import base64
 
@@ -359,19 +398,53 @@ class RuntimeContainer:
             store=RedisEncryptedMaskStore(self.redis_client),
             fernet_key=fernet_key,
         )
-        transport = HttpModelTransport(
+        effective_transport = transport or HttpModelTransport(
             self.runtime_settings.model_gateway_url,
             connect_timeout_seconds=self.runtime_settings.gateway_connect_timeout_seconds,
             api_key=self.runtime_settings.external_model_api_key.get_secret_value().strip() or None,
         )
         return GovernedModelGateway(
-            transport=transport,
+            transport=effective_transport,
             prompt_registry=PostgresPromptRegistry(self.session_factory),
             pii_masker=masker,
             call_recorder=PostgresModelCallRecorder(self.session_factory),
             redis_store=self.redis_store,
             is_external_provider=is_external_provider,
         )
+
+    def build_shadow_eval_service(self) -> LocalShadowEvalService:
+        """Construct LocalShadowEvalService with configured IoU threshold."""
+        return LocalShadowEvalService(
+            default_iou_threshold=self.runtime_settings.shadow_iou_threshold,
+        )
+
+    def build_quality_gate_service(
+        self,
+        *,
+        model_gateway: ModelGateway | None = None,
+        initial_versions: list[DeploymentVersionRef] | None = None,
+        require_verdict_for_cutover: bool = True,
+    ) -> LocalQualityGateService:
+        """Construct LocalQualityGateService wired to ModelGateway for blind Judge."""
+        gw = model_gateway or self.build_model_gateway(is_external_provider=True)
+        return LocalQualityGateService(
+            model_gateway=gw,
+            judge_model_alias=self.runtime_settings.judge_model_alias,
+            judge_prompt_version=self.runtime_settings.judge_prompt_version,
+            initial_versions=initial_versions,
+            require_verdict_for_cutover=require_verdict_for_cutover,
+        )
+
+    def build_feedback_service(
+        self,
+        *,
+        state_path: Path | None = None,
+    ) -> LocalFeedbackService:
+        """Construct LocalFeedbackService wired to PostgresFeedbackRepository."""
+        repo = PostgresFeedbackRepository(self.session_factory)
+        if state_path is not None:
+            return LocalFeedbackService.from_state_file(state_path, postgres_repo=repo)
+        return LocalFeedbackService(postgres_repo=repo)
 
     def build_external_parser_adapter(self) -> ParserAdapter:
         """Build ProxyExternalParserAdapter targeting the isolated parser-proxy service."""
@@ -469,11 +542,17 @@ class RuntimeContainer:
         *,
         model_gateway: ModelGateway | None = None,
         external_parser_adapter: ParserAdapter | None = None,
+        allow_external_judge: bool | None = None,
         lease_owner: str = "worker-eval",
     ) -> LlmEvalRunner:
-        """Construct LlmEvalRunner for Wave 2 REGRESSION runs (`REPORT_ONLY`)."""
+        """Construct LlmEvalRunner wired with runtime gateway and judge settings."""
         ext_adapter = external_parser_adapter or self.build_external_parser_adapter()
         gw = model_gateway or self.build_model_gateway(is_external_provider=True)
+        effective_judge = (
+            self.runtime_settings.allow_external_judge
+            if allow_external_judge is None
+            else allow_external_judge
+        )
         return LlmEvalRunner(
             session_factory=self.session_factory,
             task_store=self.task_store,
@@ -482,7 +561,7 @@ class RuntimeContainer:
             local_parser_adapter=LocalParserAdapter(self.object_store),
             external_parser_adapter=ext_adapter,
             external_parser_versions=self.runtime_settings.parsed_external_parser_versions(),
-            allow_external_judge=False,
+            allow_external_judge=effective_judge,
             audit_repo=AuditLogRepository(self.lock_manager),
             lease_owner=lease_owner,
         )

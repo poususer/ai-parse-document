@@ -1,4 +1,4 @@
-"""Main API FastAPI application mounting all 57 Wave 2 `/api/v1` routes & timers."""
+"""Main API FastAPI application mounting all 58 Wave 2/3 `/api/v1` routes & timers."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from apd.auth import (
     register_exception_handlers,
 )
 from apd.contracts import ApdContractError, ErrorCode
+from apd.dashboard import dashboard_router
 from apd.evaluation import evaluation_router
 from apd.filling import FillingService, create_filling_router
 from apd.ingest import IngestService, create_ingest_router
@@ -114,7 +115,7 @@ def create_api_app(
     enable_timers: bool | None = None,
     bootstrap_on_startup: bool = True,
 ) -> FastAPI:
-    """Create the FastAPI application mounting all 57 Wave 2 `/api/v1` routes."""
+    """Create the FastAPI application mounting all 58 Wave 2/3 `/api/v1` routes."""
 
     @contextlib.asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
@@ -128,6 +129,10 @@ def create_api_app(
         app_instance.state.auth_container = active.auth_container
         app_instance.state.tasks_container = active.tasks_container
         app_instance.state.evaluation_container = active.evaluation_container
+        app_instance.state.dashboard_container = active.dashboard_container
+        app_instance.state.shadow_eval_service = active.shadow_eval_service
+        app_instance.state.quality_gate_service = active.quality_gate_service
+        app_instance.state.feedback_service = active.feedback_service
 
         if bootstrap_on_startup:
             active.bootstrap()
@@ -152,7 +157,7 @@ def create_api_app(
                 active.dispose()
 
     app = FastAPI(
-        title="AI Parse Document (v1.1) Wave 2 API",
+        title="AI Parse Document (v1.1) Wave 3 API",
         version="1.1.0",
         lifespan=lifespan,
     )
@@ -162,6 +167,10 @@ def create_api_app(
         app.state.auth_container = container.auth_container
         app.state.tasks_container = container.tasks_container
         app.state.evaluation_container = container.evaluation_container
+        app.state.dashboard_container = container.dashboard_container
+        app.state.shadow_eval_service = container.shadow_eval_service
+        app.state.quality_gate_service = container.quality_gate_service
+        app.state.feedback_service = container.feedback_service
 
     register_exception_handlers(app)
 
@@ -193,7 +202,7 @@ def create_api_app(
     def _filling_service(request: Request) -> FillingService:
         return _get_runtime_container(request).filling_service
 
-    # Mount all 57 Wave 2 `/api/v1` routes
+    # Mount all 58 Wave 2/3 `/api/v1` routes
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(
         create_ingest_router(
@@ -210,6 +219,7 @@ def create_api_app(
         prefix="/api/v1",
     )
     app.include_router(evaluation_router, prefix="/api/v1")
+    app.include_router(dashboard_router, prefix="/api/v1")
     app.include_router(tasks_router, prefix="/api/v1")
 
     return app

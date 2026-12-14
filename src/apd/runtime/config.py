@@ -1,4 +1,4 @@
-"""Runtime configuration for the 8 single-host Wave 2 services."""
+"""Runtime configuration for the 8 single-host Wave 2/3 services."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class RuntimeSettings(BaseSettings):
-    """Runtime settings for API, Celery workers, timers, and egress proxies."""
+    """Runtime settings for API, Celery workers, timers, egress proxies, and Wave 3 quality."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -76,6 +76,28 @@ class RuntimeSettings(BaseSettings):
     seed_dev_accounts: bool = Field(
         default=True,
         alias="APD_SEED_DEV_ACCOUNTS",
+    )
+    allow_external_judge: bool = Field(
+        default=False,
+        alias="APD_ALLOW_EXTERNAL_JUDGE",
+    )
+    judge_model_alias: str = Field(
+        default="judge-default",
+        alias="APD_JUDGE_MODEL_ALIAS",
+    )
+    judge_prompt_version: str = Field(
+        default="judge@1",
+        alias="APD_JUDGE_PROMPT_VERSION",
+    )
+    shadow_iou_threshold: float = Field(
+        default=0.5,
+        ge=0.5,
+        le=1.0,
+        alias="APD_SHADOW_IOU_THRESHOLD",
+    )
+    feedback_state_path: str = Field(
+        default=".apd-feedback-state.json",
+        alias="APD_FEEDBACK_STATE_PATH",
     )
 
     def parsed_external_parser_versions(self) -> set[str]:
