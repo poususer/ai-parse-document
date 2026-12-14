@@ -410,6 +410,7 @@ class CutoverApproval(ContractModel):
     approved_at: datetime
     candidate_version: DeploymentVersionRef
     rollback_target: DeploymentVersionRef
+    reason: str | None = None
 
     @model_validator(mode="after")
     def _validate_rollback_target(self) -> CutoverApproval:

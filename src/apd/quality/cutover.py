@@ -161,6 +161,25 @@ class CutoverAndRollbackManager:
         """Return all historically approved version bundles for a ModelPurpose."""
         return list(self._approved_versions.get(purpose, {}).values())
 
+    def list_cutovers(self, purpose: ModelPurpose | None = None) -> list[CutoverApproval]:
+        """Return recorded cutover approvals, optionally filtered by ModelPurpose."""
+        items = list(self._cutovers_by_approval_id.values())
+        if purpose is not None:
+            items = [item for item in items if item.candidate_version.purpose == purpose]
+        return items
+
+    def list_rollbacks(
+        self,
+        purpose: ModelPurpose | None = None,
+    ) -> list[tuple[RollbackRequest, RollbackRecord]]:
+        """Return recorded rollback request/record pairs, optionally filtered by ModelPurpose."""
+        items = list(self._rollbacks_by_audit_id.values())
+        if purpose is not None:
+            items = [
+                (req, rec) for req, rec in items if rec.restored_version.purpose == purpose
+            ]
+        return items
+
     @property
     def audit_entries(self) -> list[QualityAuditEntry]:
         """Return recorded cutover/rollback audit entries."""
@@ -319,12 +338,14 @@ class CutoverAndRollbackManager:
             )
 
         purpose = approval.candidate_version.purpose
-        allow_ctx = {
+        allow_ctx: dict[str, Any] = {
             "offline_report_task_id": approval.offline_report_task_id,
             "candidate_version_id": approval.candidate_version.version_id,
             "rollback_target_version_id": approval.rollback_target.version_id,
             "purpose": purpose.value,
         }
+        if approval.reason:
+            allow_ctx["reason"] = approval.reason
         if self._repo is not None:
             self._repo.record_cutover_audit(
                 approval_id=approval.approval_id,

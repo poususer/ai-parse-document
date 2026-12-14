@@ -228,8 +228,63 @@ def create_filling_router(
             },
         )
 
+    @router.get("/fill-tasks/{task_id}/preview")
+    def get_fill_task_preview(
+        task_id: str,
+        request: Request,
+        subject: subject_dep,
+        service: service_dep,
+    ) -> JSONResponse:
+        req_id = extract_request_id(request)
+        res = service.get_fill_task_preview(
+            subject=subject,
+            request_id=req_id,
+            task_id=task_id,
+        )
+        return success_response(
+            request_id=req_id,
+            status_code=res.status_code,
+            data=res.data.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    @router.get("/fill-tasks/{task_id}/preview/pages/{page}")
+    def get_fill_task_preview_page(
+        task_id: str,
+        page: int,
+        request: Request,
+        subject: subject_dep,
+        service: service_dep,
+        dpi: Annotated[int, Query()] = 150,
+        format: Annotated[str, Query()] = "png",
+    ) -> Response:
+        req_id = extract_request_id(request)
+        stream = service.render_fill_task_preview_page(
+            subject=subject,
+            request_id=req_id,
+            task_id=task_id,
+            page=page,
+            dpi=dpi,
+            fmt=format,
+        )
+        headers = {
+            "Content-Disposition": "inline",
+            "Cache-Control": "no-store, max-age=0",
+            "X-Content-Type-Options": "nosniff",
+            "X-Request-ID": str(req_id),
+            "X-Page-Number": str(stream.page),
+            "X-Page-Count": str(stream.page_count),
+            "X-Has-Red-Alerts": "true" if stream.has_red_alerts else "false",
+        }
+        return Response(
+            content=stream.image_bytes,
+            status_code=200,
+            media_type=stream.media_type,
+            headers=headers,
+        )
+
     # ------------------------------------------------------------------
-    # §4.3 Profile & Corrections (5 routes)
+    # §4.3 Profile & Corrections (5 routes) + Document Preview (2 routes)
     # ------------------------------------------------------------------
 
     @router.get("/companies/{company_id}/profile")
@@ -342,6 +397,59 @@ def create_filling_router(
             request_id=req_id,
             status_code=res.status_code,
             data=res.data.model_dump(mode="json"),
+        )
+
+    @router.get("/documents/{doc_id}/preview")
+    def get_document_preview(
+        doc_id: str,
+        request: Request,
+        subject: subject_dep,
+        service: service_dep,
+    ) -> JSONResponse:
+        req_id = extract_request_id(request)
+        res = service.get_document_preview(
+            subject=subject,
+            request_id=req_id,
+            doc_id=doc_id,
+        )
+        return success_response(
+            request_id=req_id,
+            status_code=res.status_code,
+            data=res.data.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    @router.get("/documents/{doc_id}/preview/pages/{page}")
+    def get_document_preview_page(
+        doc_id: str,
+        page: int,
+        request: Request,
+        subject: subject_dep,
+        service: service_dep,
+        dpi: Annotated[int, Query()] = 150,
+        format: Annotated[str, Query()] = "png",
+    ) -> Response:
+        req_id = extract_request_id(request)
+        stream = service.render_document_preview_page(
+            subject=subject,
+            request_id=req_id,
+            doc_id=doc_id,
+            page=page,
+            dpi=dpi,
+            fmt=format,
+        )
+        return Response(
+            content=stream.image_bytes,
+            status_code=200,
+            media_type=stream.media_type,
+            headers={
+                "Content-Disposition": "inline",
+                "Cache-Control": "no-store, max-age=0",
+                "X-Content-Type-Options": "nosniff",
+                "X-Request-ID": str(req_id),
+                "X-Page-Number": str(stream.page),
+                "X-Page-Count": str(stream.page_count),
+            },
         )
 
     @router.post("/companies/{company_id}/corrections", status_code=201)

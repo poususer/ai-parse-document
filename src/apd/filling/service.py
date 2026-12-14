@@ -31,6 +31,7 @@ from apd.contracts import (
     CompanyResolution,
     ConfirmationStatus,
     ConflictRecord,
+    DocumentUploadStatus,
     ErrorCode,
     ErrorItem,
     ErrorScope,
@@ -76,16 +77,27 @@ from apd.filling.schemas import (
     CreateProfileCorrectionRequest,
     CreateProfileCorrectionResponse,
     DocumentPageResponse,
+    DocumentPreviewMetaResponse,
     FillReportFieldItem,
     FillTaskDetailResponse,
     FillTaskFieldItem,
+    FillTaskPreviewMetaResponse,
     FillTaskReportResponse,
     IssueDownloadRequest,
     IssueDownloadResponse,
+    PreviewPageDimension,
     ProfileFieldItem,
     ProfileVersionListItem,
 )
 from apd.ingest.runner import is_download_binding_valid
+from apd.pdf.preview import (
+    DEFAULT_PREVIEW_DPI,
+    MAX_PREVIEW_DPI,
+    SUPPORTED_PREVIEW_FORMATS,
+    inspect_preview_metadata,
+    render_preview_page,
+    validate_preview_params,
+)
 from apd.policy import AccessContext, Permission, authorize, scan_credentials
 from apd.profiles import (
     ProfileCorrectionRequest,
@@ -194,6 +206,20 @@ class DownloadStreamResult:
     filename: str
     has_red_alerts: bool
     presigned_internal_url: str | None = None
+
+
+@dataclass(frozen=True)
+class PreviewPageStreamResult:
+    """Watermarked single-page raster preview payload and metadata."""
+
+    image_bytes: bytes
+    media_type: str
+    page: int
+    page_count: int
+    width: int
+    height: int
+    render_mode: str
+    has_red_alerts: bool | None = None
 
 
 class FillingService:
@@ -1653,16 +1679,20 @@ class FillingService:
                 session,
                 request_id=request_id,
                 actor_id=subject.user_uuid,
-                action=AuditAction.DOWNLOAD_ACCESSED.value,
+                action=AuditAction.PDF_DOWNLOAD_EXPORT.value,
                 resource_type="fill_task",
                 resource_id=fill_uuid,
                 company_id=effective_company,
                 sensitivity_level=sensitivity.value,
                 decision="ALLOW",
+                reason_code="PDF_DOWNLOAD_EXPORT",
                 context={
+                    "audit_track": "PDF_DOWNLOAD_EXPORT",
+                    "risk_tier": "HIGH",
                     "ticket_id": str(ticket_uuid),
                     "object_id": str(pdf_obj.id),
                     "has_red_alerts": has_red_alerts,
+                    "purpose": purpose_str,
                 },
             )
 
@@ -2492,3 +2522,438 @@ class FillingService:
                 status_code=201,
                 etag=format_etag(company_row.revision),
             )
+
+    # ------------------------------------------------------------------
+    # 13. Server-side per-page raster preview & dual-track audit
+    # ------------------------------------------------------------------
+
+    def _ensure_preview_role(
+        self,
+        session: Session,
+        *,
+        subject: AuthenticatedSubject,
+        request_id: uuid.UUID,
+        resource_type: str,
+        resource_uuid: uuid.UUID,
+    ) -> None:
+        """Deny callers lacking COMPANY_DATA_READ (e.g. ADMIN) with 403 AUTH_FORBIDDEN."""
+        probe = authorize(
+            subject.actor,
+            AccessContext(
+                permission=Permission.COMPANY_DATA_READ,
+                resource_id=str(resource_uuid),
+                mask_unauthorized_as_not_found=True,
+            ),
+        )
+        if probe.reason_code in (
+            "PERMISSION_DENIED",
+            "NO_ACTIVE_ROLE_GRANTS",
+            "USER_DISABLED",
+            "SERVICE_ACCOUNT_INTERACTIVE_FORBIDDEN",
+        ):
+            self._audit_repo.append(
+                session,
+                request_id=request_id,
+                actor_id=subject.user_uuid,
+                action=AuditAction.PREVIEW_PAGE_VIEW.value,
+                resource_type=resource_type,
+                resource_id=resource_uuid,
+                decision="DENY",
+                reason_code=probe.reason_code,
+                context={"permission": Permission.COMPANY_DATA_READ.value},
+            )
+            session.commit()
+            raise ApdContractError(
+                probe.error_code or ErrorCode.AUTH_FORBIDDEN,
+                f"Authorization denied: {probe.reason_code}",
+            )
+
+    def _load_fill_preview_target(
+        self,
+        *,
+        subject: AuthenticatedSubject,
+        request_id: uuid.UUID,
+        task_id: str,
+    ) -> tuple[
+        uuid.UUID,
+        uuid.UUID | None,
+        SensitivityLevel,
+        TaskStatus,
+        bool,
+        SourceRef,
+    ]:
+        task_uuid = _parse_uuid(task_id, field_name="task_id")
+        with session_scope(self._session_factory) as session:
+            self._ensure_preview_role(
+                session,
+                subject=subject,
+                request_id=request_id,
+                resource_type="fill_task",
+                resource_uuid=task_uuid,
+            )
+            task_row, fill_row, batch = self._authorize_fill_task_read(
+                session,
+                subject=subject,
+                request_id=request_id,
+                task_uuid=task_uuid,
+                permission=Permission.COMPANY_DATA_READ,
+                audit_action=AuditAction.PREVIEW_PAGE_VIEW.value,
+            )
+            if task_row.status not in (
+                TaskStatus.SUCCEEDED.value,
+                TaskStatus.PARTIAL_SUCCESS.value,
+            ):
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Only completed fill tasks may be previewed",
+                )
+            rc_failed = (
+                int((fill_row.render_check or {}).get("failed_count", 0))
+                if fill_row.render_check
+                else 0
+            )
+            if fill_row.pdf_object_id is None or rc_failed > 0:
+                raise ApdContractError(
+                    ErrorCode.PDF_VERIFY_FAILED,
+                    "No verified PDF artifact is available for preview",
+                )
+            if not is_download_binding_valid(session, fill_task_id=task_uuid):
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Preview revoked due to company rebind or merge",
+                )
+
+            pdf_obj = session.get(ObjectModel, fill_row.pdf_object_id)
+            if pdf_obj is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "PDF object not found")
+
+            sensitivity = SensitivityLevel(fill_row.sensitivity_level)
+            effective_company = task_row.company_id or batch.company_id
+            pdf_ref = SourceRef(
+                object_id=str(pdf_obj.id),
+                version_id=pdf_obj.version_id,
+                sha256=bytes32_to_hex(pdf_obj.sha256),
+                media_type=pdf_obj.media_type,
+                sensitivity_level=sensitivity,
+                company_id=str(effective_company) if effective_company else None,
+                size_bytes=pdf_obj.size_bytes,
+            )
+            return (
+                task_uuid,
+                effective_company,
+                sensitivity,
+                TaskStatus(task_row.status),
+                bool(fill_row.has_red_alerts),
+                pdf_ref,
+            )
+
+    def _load_document_preview_target(
+        self,
+        *,
+        subject: AuthenticatedSubject,
+        request_id: uuid.UUID,
+        doc_id: str,
+    ) -> tuple[
+        uuid.UUID,
+        uuid.UUID,
+        uuid.UUID | None,
+        SensitivityLevel,
+        str,
+        SourceRef,
+    ]:
+        doc_uuid = _parse_uuid(doc_id, field_name="doc_id")
+        with session_scope(self._session_factory) as session:
+            self._ensure_preview_role(
+                session,
+                subject=subject,
+                request_id=request_id,
+                resource_type="document",
+                resource_uuid=doc_uuid,
+            )
+            doc = session.get(DocumentModel, doc_uuid)
+            if doc is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Document not found")
+            batch = session.get(UploadBatchModel, doc.batch_id)
+            if batch is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Batch not found")
+
+            sensitivity = SensitivityLevel(batch.sensitivity_level)
+            self._require_access(
+                session,
+                subject=subject,
+                request_id=request_id,
+                permission=Permission.COMPANY_DATA_READ,
+                audit_action=AuditAction.PREVIEW_PAGE_VIEW.value,
+                resource_type="document",
+                resource_uuid=doc.id,
+                company_uuid=batch.company_id,
+                batch_uuid=batch.id if batch.company_id is None else None,
+                uploaded_by_uuid=batch.uploaded_by if batch.company_id is None else None,
+                sensitivity=sensitivity,
+                mask_as_not_found=True,
+            )
+
+            if (
+                doc.upload_status != DocumentUploadStatus.READY.value
+                or doc.object_id is None
+            ):
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Document upload is not READY for preview",
+                    errors=[
+                        ErrorItem(
+                            scope=ErrorScope.DOCUMENT,
+                            ref_id=str(doc.id),
+                            code=ErrorCode.TASK_STATE_CONFLICT,
+                            retryable=False,
+                        )
+                    ],
+                )
+            src_obj = session.get(ObjectModel, doc.object_id)
+            if src_obj is None:
+                raise ApdContractError(
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Document source object not found",
+                )
+
+            src_ref = SourceRef(
+                object_id=str(src_obj.id),
+                version_id=src_obj.version_id,
+                sha256=bytes32_to_hex(src_obj.sha256),
+                media_type=doc.media_type,
+                sensitivity_level=sensitivity,
+                doc_id=str(doc.id),
+                batch_id=str(batch.id),
+                company_id=str(batch.company_id) if batch.company_id else None,
+                size_bytes=src_obj.size_bytes,
+            )
+            return (
+                doc.id,
+                batch.id,
+                batch.company_id,
+                sensitivity,
+                doc.media_type,
+                src_ref,
+            )
+
+    def get_fill_task_preview(
+        self,
+        *,
+        subject: AuthenticatedSubject,
+        request_id: uuid.UUID,
+        task_id: str,
+    ) -> FillingServiceResult[FillTaskPreviewMetaResponse]:
+        """Return preview page metadata for a completed filled PDF."""
+        (
+            task_uuid,
+            _company_uuid,
+            sensitivity,
+            task_status,
+            has_red_alerts,
+            pdf_ref,
+        ) = self._load_fill_preview_target(
+            subject=subject,
+            request_id=request_id,
+            task_id=task_id,
+        )
+        pdf_bytes = self._object_store.open_version(pdf_ref)
+        inspected = inspect_preview_metadata(
+            pdf_bytes,
+            media_type="application/pdf",
+            resource_id=str(task_uuid),
+            sensitivity=sensitivity,
+            default_dpi=DEFAULT_PREVIEW_DPI,
+        )
+        data = FillTaskPreviewMetaResponse(
+            task_id=str(task_uuid),
+            status=task_status,
+            pdf_available=True,
+            has_red_alerts=has_red_alerts,
+            media_type="application/pdf",
+            render_mode=inspected.render_mode,
+            page_count=inspected.page_count or 1,
+            pages=[
+                PreviewPageDimension(page=p.page, width=p.width, height=p.height)
+                for p in inspected.pages
+            ],
+            supported_formats=list(SUPPORTED_PREVIEW_FORMATS),
+            default_dpi=DEFAULT_PREVIEW_DPI,
+            max_dpi=MAX_PREVIEW_DPI,
+        )
+        return FillingServiceResult(data=data, status_code=200)
+
+    def render_fill_task_preview_page(
+        self,
+        *,
+        subject: AuthenticatedSubject,
+        request_id: uuid.UUID,
+        task_id: str,
+        page: int,
+        dpi: int = DEFAULT_PREVIEW_DPI,
+        fmt: str = "png",
+    ) -> PreviewPageStreamResult:
+        """Render a watermarked single-page raster preview for a filled PDF and record audit."""
+        eff_dpi, eff_fmt = validate_preview_params(page=page, dpi=dpi, fmt=fmt)
+        (
+            task_uuid,
+            company_uuid,
+            sensitivity,
+            _task_status,
+            has_red_alerts,
+            pdf_ref,
+        ) = self._load_fill_preview_target(
+            subject=subject,
+            request_id=request_id,
+            task_id=task_id,
+        )
+        pdf_bytes = self._object_store.open_version(pdf_ref)
+        rendered = render_preview_page(
+            pdf_bytes,
+            media_type="application/pdf",
+            resource_id=f"fill:{task_uuid}",
+            sensitivity=sensitivity,
+            user_label=subject.principal.subject,
+            page=page,
+            dpi=eff_dpi,
+            fmt=eff_fmt,
+        )
+        with session_scope(self._session_factory) as session:
+            self._audit_repo.append(
+                session,
+                request_id=request_id,
+                actor_id=subject.user_uuid,
+                action=AuditAction.PREVIEW_PAGE_VIEW.value,
+                resource_type="fill_task",
+                resource_id=task_uuid,
+                company_id=company_uuid,
+                sensitivity_level=sensitivity.value,
+                decision="ALLOW",
+                reason_code="PREVIEW_PAGE_VIEW",
+                context={
+                    "audit_track": "PREVIEW_PAGE_VIEW",
+                    "risk_tier": "LOW",
+                    "object_id": pdf_ref.object_id,
+                    "page": rendered.page,
+                    "page_count": rendered.page_count,
+                    "dpi": eff_dpi,
+                    "format": eff_fmt,
+                    "render_mode": rendered.render_mode,
+                    "has_red_alerts": has_red_alerts,
+                },
+            )
+        return PreviewPageStreamResult(
+            image_bytes=rendered.image_bytes,
+            media_type=rendered.media_type,
+            page=rendered.page,
+            page_count=rendered.page_count,
+            width=rendered.width,
+            height=rendered.height,
+            render_mode=rendered.render_mode,
+            has_red_alerts=has_red_alerts,
+        )
+
+    def get_document_preview(
+        self,
+        *,
+        subject: AuthenticatedSubject,
+        request_id: uuid.UUID,
+        doc_id: str,
+    ) -> FillingServiceResult[DocumentPreviewMetaResponse]:
+        """Return preview capability and page metadata for an uploaded source document."""
+        doc_uuid, batch_uuid, _company_uuid, sensitivity, media_type, src_ref = (
+            self._load_document_preview_target(
+                subject=subject,
+                request_id=request_id,
+                doc_id=doc_id,
+            )
+        )
+        raw_bytes = self._object_store.open_version(src_ref)
+        inspected = inspect_preview_metadata(
+            raw_bytes,
+            media_type=media_type,
+            resource_id=str(doc_uuid),
+            sensitivity=sensitivity,
+            default_dpi=DEFAULT_PREVIEW_DPI,
+        )
+        data = DocumentPreviewMetaResponse(
+            doc_id=str(doc_uuid),
+            batch_id=str(batch_uuid),
+            media_type=media_type,
+            sensitivity_level=sensitivity,
+            preview_supported=inspected.preview_supported,
+            render_mode=inspected.render_mode,
+            page_count=inspected.page_count,
+            pages=[
+                PreviewPageDimension(page=p.page, width=p.width, height=p.height)
+                for p in inspected.pages
+            ],
+            unsupported_reason=inspected.unsupported_reason,
+            supported_formats=list(SUPPORTED_PREVIEW_FORMATS),
+            default_dpi=DEFAULT_PREVIEW_DPI,
+            max_dpi=MAX_PREVIEW_DPI,
+        )
+        return FillingServiceResult(data=data, status_code=200)
+
+    def render_document_preview_page(
+        self,
+        *,
+        subject: AuthenticatedSubject,
+        request_id: uuid.UUID,
+        doc_id: str,
+        page: int,
+        dpi: int = DEFAULT_PREVIEW_DPI,
+        fmt: str = "png",
+    ) -> PreviewPageStreamResult:
+        """Render a watermarked single-page raster preview for an uploaded document."""
+        eff_dpi, eff_fmt = validate_preview_params(page=page, dpi=dpi, fmt=fmt)
+        doc_uuid, _batch_uuid, company_uuid, sensitivity, media_type, src_ref = (
+            self._load_document_preview_target(
+                subject=subject,
+                request_id=request_id,
+                doc_id=doc_id,
+            )
+        )
+        raw_bytes = self._object_store.open_version(src_ref)
+        rendered = render_preview_page(
+            raw_bytes,
+            media_type=media_type,
+            resource_id=f"doc:{doc_uuid}",
+            sensitivity=sensitivity,
+            user_label=subject.principal.subject,
+            page=page,
+            dpi=eff_dpi,
+            fmt=eff_fmt,
+        )
+        with session_scope(self._session_factory) as session:
+            self._audit_repo.append(
+                session,
+                request_id=request_id,
+                actor_id=subject.user_uuid,
+                action=AuditAction.PREVIEW_PAGE_VIEW.value,
+                resource_type="document",
+                resource_id=doc_uuid,
+                company_id=company_uuid,
+                sensitivity_level=sensitivity.value,
+                decision="ALLOW",
+                reason_code="PREVIEW_PAGE_VIEW",
+                context={
+                    "audit_track": "PREVIEW_PAGE_VIEW",
+                    "risk_tier": "LOW",
+                    "object_id": src_ref.object_id,
+                    "media_type": media_type,
+                    "page": rendered.page,
+                    "page_count": rendered.page_count,
+                    "dpi": eff_dpi,
+                    "format": eff_fmt,
+                    "render_mode": rendered.render_mode,
+                },
+            )
+        return PreviewPageStreamResult(
+            image_bytes=rendered.image_bytes,
+            media_type=rendered.media_type,
+            page=rendered.page,
+            page_count=rendered.page_count,
+            width=rendered.width,
+            height=rendered.height,
+            render_mode=rendered.render_mode,
+        )

@@ -259,3 +259,44 @@ class CreateProfileCorrectionResponse(ContractModel):
     version_no: int
     changed_paths: list[str]
     revision: int
+
+
+class PreviewPageDimension(ContractModel):
+    """Pixel dimension summary for a single previewable page."""
+
+    page: int = Field(ge=1)
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+
+
+class FillTaskPreviewMetaResponse(ContractModel):
+    """`GET /fill-tasks/{task_id}/preview` metadata response."""
+
+    task_id: OpaqueId
+    status: TaskStatus
+    pdf_available: bool
+    has_red_alerts: bool
+    media_type: str = "application/pdf"
+    render_mode: str = "PDF_RASTER"
+    page_count: int = Field(ge=1)
+    pages: list[PreviewPageDimension] = Field(default_factory=list)
+    supported_formats: list[str] = Field(default_factory=list)
+    default_dpi: int
+    max_dpi: int
+
+
+class DocumentPreviewMetaResponse(ContractModel):
+    """`GET /documents/{doc_id}/preview` metadata response."""
+
+    doc_id: OpaqueId
+    batch_id: OpaqueId
+    media_type: str
+    sensitivity_level: SensitivityLevel
+    preview_supported: bool
+    render_mode: str
+    page_count: int | None = None
+    pages: list[PreviewPageDimension] = Field(default_factory=list)
+    unsupported_reason: str | None = None
+    supported_formats: list[str] = Field(default_factory=list)
+    default_dpi: int
+    max_dpi: int

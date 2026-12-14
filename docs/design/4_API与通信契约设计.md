@@ -1,6 +1,6 @@
 # 4 API 与通信契约设计
 
-**实施定稿 v1.1**。依据 `../../requirement.md`、[增量单](../../requirement_delta_v1_1.md)、[信任边界](1_系统与技术架构设计.md)、[算法](2_AI能力与编排设计.md)和[数据字典](3_数据模型与存储设计.md)。路径相对内网同源 `/api/v1`。`<…>` 均为合成占位符。共 58 条方法与路径组合，含 17 条双评测接口。Wave 2 交付 57 条，Wave 3 加看板并启用影子、Judge 和强制门禁策略。
+**实施定稿 v1.1**。依据 `../../requirement.md`、[增量单](../../requirement_delta_v1_1.md)、[信任边界](1_系统与技术架构设计.md)、[算法](2_AI能力与编排设计.md)和[数据字典](3_数据模型与存储设计.md)。路径相对内网同源 `/api/v1`。`<…>` 均为合成占位符。共 65 条方法与路径组合，含 20 条双评测与门禁治理接口。Wave 2 交付 57 条，Wave 3 扩展看板、ENFORCE 切流审批/回滚及免下载逐页光栅预览。
 
 ## 1. 通用约定
 
@@ -64,11 +64,11 @@
 | 能力 | `OPERATOR` | `REVIEWER` | `ADMIN` |
 |---|---|---|---|
 | 建公司、上传、定级、触发解析、填表和套用默认 | 是 | — | — |
-| 授权公司的档案、证据、成品与报告 | 是 | 是 | — |
+| 授权公司的档案、证据、成品与报告（含逐页光栅预览） | 是 | 是 | — |
 | 归属改绑或合并、异常字段纠错、独立复核脱敏副本和离线回流 | — | 是 | — |
 | 已发布模板清单 | 是 | 是 | 是 |
 | 模板导入、映射、修订、发布 | — | — | 是 |
-| 数据集、双评测、分数、去值报告 | — | — | 是 |
+| 数据集、双评测、分数、去值报告、ENFORCE 切流审批与回滚 | — | — | 是 |
 | 去值审计查询、授予与撤销权限 | — | — | 是 |
 
 角色可叠加，逐项校验公司、用途、密级。仅组织级操作员可建公司，创建时赋该公司权限。敏感下载另需 `sensitive.download`，评测原始 I/O 需 `eval.trace.read` 和全部来源公司授权。管理员无隐含业务读取权。复核者不能审批自己的材料或纠错，回流审核走离线命令。任务、订阅、下载继承资源权限，取消限仍有执行权的发起人。无权探测 ID 返回 404，已知动作缺权限 403。服务主体不可交互登录。
@@ -79,7 +79,7 @@
 | `POST /users/{user_id}/roles` | `{"code":"REVIEWER","company_id":"<company_id>","permissions":[],"expires_at":"<time>"}` | 201，`{"grant_id":"<grant_id>"}`，附加权限仅限角色许可的显式授权 |
 | `POST /users/{user_id}/roles/{grant_id}/revoke` | `{"reason":"<reason_code>"}` | `{"revoked":true}`，使授权到期并提升 `auth_version` |
 
-登录、刷新、退出、授权变更、定级与封包、路由拒绝、外联与脱敏、档案读取和纠错、离线审核回流、模板发布、评测冻结和执行、门禁、取消、下载签发与实际访问均写 `audit_logs`。写入同事务记录，受控读取和出站先记授权再记结果，审计不可用时拒绝高风险操作。仅记 ID、用途、决策、版本和计量，禁止记录凭据、查询串、明文值和模型正文。
+登录、刷新、退出、授权变更、定级与封包、路由拒绝、外联与脱敏、档案读取和纠错、离线审核回流、模板发布、评测冻结和执行、门禁与 ENFORCE 切流/回滚、取消、逐页预览（轻量 `PREVIEW_PAGE_VIEW`）、下载签发与高风险正式下载（`PDF_DOWNLOAD_EXPORT`）均写 `audit_logs`。写入同事务记录，受控读取、切流/回滚和出站先持久化审计再变更状态，审计不可用时拒绝高风险操作。仅记 ID、用途、决策、版本和计量，禁止记录凭据、查询串、明文值和模型正文。
 
 ## 3. 资料上传与解析
 
@@ -157,7 +157,9 @@
 | `GET /fill-tasks/{task_id}/fields` | 可按 `value_source_tier,render_status,alert_level` 筛选 | 按域返回 `field_id,output_value,value_source_tier,confidence_score,alert_level,conflicts,render_status,reason,inputs` |
 | `GET /fill-tasks/{task_id}/report` | 可按 `exceptions_only=true` 筛选 | `task_trust_score,has_red_alerts,resolution,conflicts,summary,missing_required,uncovered_documents,checks,items`，逐域项同字段接口并附证据与待补项 |
 | `POST /fill-tasks/{task_id}/download` | `{"purpose":"<purpose_code>"}` | `{"url":"<temporary_internal_url>","expires_at":"<time>","sha256":"<digest>","has_red_alerts":true}`，仅可下载成品 |
-| `GET /downloads/{ticket_id}` | 签发 URL 的短时签名参数及同主体 Bearer | 200，`application/pdf`、`Content-Disposition: attachment`，响应头 `X-Has-Red-Alerts: true` 或 `false` |
+| `GET /downloads/{ticket_id}` | 签发 URL 的短时签名参数及同主体 Bearer | 200，`application/pdf`、`Content-Disposition: attachment`，响应头 `X-Has-Red-Alerts: true` 或 `false`，审计 `PDF_DOWNLOAD_EXPORT` |
+| `GET /fill-tasks/{task_id}/preview` | 无请求体（限 `OPERATOR`/`REVIEWER`，`ADMIN` 返回 403） | 200，`task_id,status,pdf_available,has_red_alerts,render_mode,page_count,pages,supported_formats,default_dpi,max_dpi` |
+| `GET /fill-tasks/{task_id}/preview/pages/{page}` | `?dpi=150&format=png`（限 `OPERATOR`/`REVIEWER`，`ADMIN` 返回 403） | 200，`image/png` 或 `image/jpeg`、`Content-Disposition: inline`、`Cache-Control: no-store, max-age=0`、`X-Content-Type-Options: nosniff`，图面烧录半透明水印（用户+UTC时间+资源ID），审计 `PREVIEW_PAGE_VIEW` |
 
 ```json
 {"batch_id":"<batch_id>","template_id":"<template_id>","as_of_date":"<business_date>"}
@@ -194,6 +196,8 @@
 
 **预签名**。核验公司、密级、权限、对象版本、任务终态及自检。内网代理签名地址绑定主体、`sid`、用途、对象版本、审计 ID 和截止时间，敏感最长 60 秒，其他 300 秒。客户端以 Bearer fetch 取流，代理复验后仅在服务端生成更短效 MinIO 预签名 GET。剥离日志签名参数，禁缓存与来源泄露，过期重签。
 
+**免下载逐页光栅预览与双轨审计**。`GET /fill-tasks/{task_id}/preview`（及其 `/pages/{page}`）与 `GET /documents/{doc_id}/preview`（及其 `/pages/{page}`）由服务端在本地零出境渲染单页 PNG/JPEG 光栅图，图面烧录半透明防泄密水印（用户主体 + UTC 时间 + 资源 ID），响应强制 `Content-Disposition: inline`、`Cache-Control: no-store, max-age=0`、`X-Content-Type-Options: nosniff`。仅授权的 `OPERATOR`/`REVIEWER` 可预览，`ADMIN` 访问返回 403 `AUTH_FORBIDDEN`。PDF 走 `pypdfium2` 光栅化，PNG/JPEG 走 Pillow，TXT/DOCX/XLSX 走安全文本降级光栅渲染，损坏或不支持媒体类型返回结构化错误码（`415 UPLOAD_FORMAT` / `422 PARSE_INVALID_IR` / `422 PDF_VERIFY_FAILED`）。审计拆分为轻量 `PREVIEW_PAGE_VIEW` 与高风险正式下载 `PDF_DOWNLOAD_EXPORT`（既有 `/download` 红警确认与 60s/300s 票据链路不变）。
+
 ### 4.3 档案与纠错
 
 | 方法与路径 | 请求 | 响应 |
@@ -202,6 +206,8 @@
 | `GET /companies/{company_id}/profile-versions` | 可按 `batch_id` 过滤 | `items` 含 `profile_version_id,parent_id,version_no,batch_id` |
 | `GET /companies/{company_id}/profile-versions/{profile_version_id}/fields` | `?confirmation_status=CONFLICT` 或 `?exceptions_only=true` | 分页字段明细，含置信度、证据与可见冲突 |
 | `GET /documents/{doc_id}/pages/{page}` | `?artifact_id=<artifact_id>` | `doc_id,page,page_kind,elements`，限被授权的冻结 IR 页面与定位，逻辑页返回源位置 |
+| `GET /documents/{doc_id}/preview` | 无请求体（限 `OPERATOR`/`REVIEWER`，`ADMIN` 返回 403） | 200，`doc_id,batch_id,media_type,sensitivity_level,preview_supported,render_mode,page_count,pages,unsupported_reason` |
+| `GET /documents/{doc_id}/preview/pages/{page}` | `?dpi=150&format=png`（限 `OPERATOR`/`REVIEWER`，`ADMIN` 返回 403） | 200，服务端光栅化/文本安全降级渲染并烧录水印，强制 `inline`、`no-store, max-age=0`、`nosniff`，审计 `PREVIEW_PAGE_VIEW` |
 | `POST /companies/{company_id}/corrections` | 当前公司 `If-Match`、基版、异常字段、修正值、理由、证据 | 201，`correction_id,profile_version_id,version_no,changed_paths` 和新 `ETag` |
 
 ```json
@@ -281,6 +287,9 @@
 | `GET /eval/llm-runs/{task_id}/report` | `?combination_key=<key>` 可选 | 返回分层均分、版本、门禁原因、基线差异、费用和分组统计 |
 | `GET /eval/llm-runs/{task_id}/scores` | 可按 `sample_id,combination_key,purpose` 过滤 | `items` 含 `call_id,rule_score,golden_score,judge_score,total_score,details,error_code`，默认去值 |
 | `GET /eval/llm-dashboard` | `?dataset_id=<dataset_id>&purpose=EXTRACT&model_name=<model>` | Wave 3，`items` 按运行与组合返回趋势点，含 `task_id,combination_key,created_at,total_score` 和版本维度 |
+| `GET /eval/cutovers` | `?purpose=EXTRACT` 可选（限 `ADMIN`） | Wave 3，`active_versions,approved_versions,cutovers,rollbacks`，查询当前生效版本及切流/回滚历史 |
+| `POST /eval/cutovers/approve` | `Idempotency-Key`，`{"offline_report_task_id":"<run_id>","candidate_version":{...},"rollback_target":{...},"reason":"<reason>"}`（限 `ADMIN`） | Wave 3，校验 `ENFORCE+PASS` 离线回归裁决，先持久化 `CUTOVER_APPROVED` 审计再更新内存生效版本 |
+| `POST /eval/cutovers/rollback` | `Idempotency-Key`，`{"target_version":{...},"from_version":{...},"reason":"<reason>","trigger_source":"MANUAL_ADMIN"}`（限 `ADMIN`） | Wave 3，回滚至历史已批准可回滚版本，先持久化 `VERSION_ROLLED_BACK` 审计再切换生效版本，过期基线返回 412 `REQ_VERSION_CONFLICT` |
 
 ```json
 {"mode":"REGRESSION","dataset_id":"<dataset_id>","baseline_run_id":"<baseline_task_id>",

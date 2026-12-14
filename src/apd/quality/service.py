@@ -153,6 +153,17 @@ class LocalQualityGateService:
         """Return all historically approved version bundles for a ModelPurpose."""
         return self._cutover.list_approved_versions(purpose)
 
+    def list_cutovers(self, purpose: ModelPurpose | None = None) -> list[CutoverApproval]:
+        """Return recorded cutover approvals, optionally filtered by ModelPurpose."""
+        return self._cutover.list_cutovers(purpose)
+
+    def list_rollbacks(
+        self,
+        purpose: ModelPurpose | None = None,
+    ) -> list[tuple[RollbackRequest, RollbackRecord]]:
+        """Return recorded rollback request/record pairs, optionally filtered by ModelPurpose."""
+        return self._cutover.list_rollbacks(purpose)
+
     def get_verdict(self, run_id: str) -> QualityGateVerdict | None:
         """Return the recorded QualityGateVerdict for run_id."""
         return self._cutover.get_verdict(run_id)

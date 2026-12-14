@@ -27,9 +27,9 @@ from apd.contracts import (
 
 def test_route_and_sort_whitelist_counts() -> None:
     assert len(WAVE2_API_ROUTES) == 57
-    assert len(API_V1_ROUTES) == 58
+    assert len(API_V1_ROUTES) == 65
     route_keys = [(r.method, r.path) for r in API_V1_ROUTES]
-    assert len(set(route_keys)) == 58
+    assert len(set(route_keys)) == 65
 
     assert len(WAVE2_SORT_WHITELISTS) == 17
     assert len(SORT_WHITELISTS) == 18
@@ -93,3 +93,22 @@ def test_api_envelope_principal_and_object_metadata() -> None:
         purpose=ObjectPurpose.SOURCE,
     )
     assert meta.bucket == StorageBucket.CASE_INPUT
+
+
+def test_runtime_openapi_mounts_all_65_routes() -> None:
+    from apd.runtime.api import create_api_app
+
+    app = create_api_app(bootstrap_on_startup=False)
+    schema = app.openapi()
+    mounted: set[tuple[str, str]] = set()
+    for full_path, methods_map in schema["paths"].items():
+        if full_path.startswith("/api/v1/"):
+            rel_path = full_path.removeprefix("/api/v1")
+            for method in methods_map:
+                m_upper = method.upper()
+                if m_upper in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                    mounted.add((m_upper, rel_path))
+
+    expected_65 = {(r.method, r.path) for r in API_V1_ROUTES}
+    assert len(expected_65) == 65
+    assert mounted == expected_65

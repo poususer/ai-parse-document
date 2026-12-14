@@ -186,10 +186,10 @@ def _ir_doc(
 def test_wave3_58_routes_18_sort_whitelists_and_llm_dashboard_e2e(
     integration_harness: IntegrationHarness,
 ) -> None:
-    """Verify 58 OpenAPI routes, Wave 2 57-route subset, 18 sort lists & live PG/MinIO dashboard."""
+    """Verify 65 OpenAPI routes, Wave 2 57-route subset, 18 sort lists & live PG/MinIO dashboard."""
     h = integration_harness
 
-    # 1. Runtime app exposes Wave 3 containers and mounts all 58 `/api/v1` routes
+    # 1. Runtime app exposes Wave 3 containers and mounts all 65 `/api/v1` routes
     assert hasattr(h.client.app.state, "dashboard_container")  # type: ignore[union-attr]
     assert hasattr(h.client.app.state, "shadow_eval_service")  # type: ignore[union-attr]
     assert hasattr(h.client.app.state, "quality_gate_service")  # type: ignore[union-attr]
@@ -206,12 +206,12 @@ def test_wave3_58_routes_18_sort_whitelists_and_llm_dashboard_e2e(
                 if m_upper in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
                     mounted_routes.add((m_upper, rel_path))
 
-    expected_58 = {(r.method, r.path) for r in API_V1_ROUTES}
+    expected_65 = {(r.method, r.path) for r in API_V1_ROUTES}
     expected_57 = {(r.method, r.path) for r in WAVE2_API_ROUTES}
-    assert len(expected_58) == 58
+    assert len(expected_65) == 65
     assert len(expected_57) == 57
     assert expected_57.issubset(mounted_routes)
-    assert mounted_routes == expected_58
+    assert mounted_routes == expected_65
     assert ("GET", "/eval/llm-dashboard") in mounted_routes
 
     assert len(SORT_WHITELISTS) == 18

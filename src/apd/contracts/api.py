@@ -360,6 +360,8 @@ API_V1_ROUTES: tuple[ApiRouteSpec, ...] = (
         requires_idempotency_key=True,
     ),
     ApiRouteSpec(method="GET", path="/downloads/{ticket_id}"),
+    ApiRouteSpec(method="GET", path="/fill-tasks/{task_id}/preview", wave=3),
+    ApiRouteSpec(method="GET", path="/fill-tasks/{task_id}/preview/pages/{page}", wave=3),
     # §4.3 Profile & Corrections (5)
     ApiRouteSpec(method="GET", path="/companies/{company_id}/profile"),
     ApiRouteSpec(method="GET", path="/companies/{company_id}/profile-versions"),
@@ -368,6 +370,8 @@ API_V1_ROUTES: tuple[ApiRouteSpec, ...] = (
         path="/companies/{company_id}/profile-versions/{profile_version_id}/fields",
     ),
     ApiRouteSpec(method="GET", path="/documents/{doc_id}/pages/{page}"),
+    ApiRouteSpec(method="GET", path="/documents/{doc_id}/preview", wave=3),
+    ApiRouteSpec(method="GET", path="/documents/{doc_id}/preview/pages/{page}", wave=3),
     ApiRouteSpec(
         method="POST",
         path="/companies/{company_id}/corrections",
@@ -406,6 +410,19 @@ API_V1_ROUTES: tuple[ApiRouteSpec, ...] = (
     ApiRouteSpec(method="GET", path="/eval/llm-runs/{task_id}/report"),
     ApiRouteSpec(method="GET", path="/eval/llm-runs/{task_id}/scores"),
     ApiRouteSpec(method="GET", path="/eval/llm-dashboard", wave=3),
+    ApiRouteSpec(method="GET", path="/eval/cutovers", wave=3),
+    ApiRouteSpec(
+        method="POST",
+        path="/eval/cutovers/approve",
+        wave=3,
+        requires_idempotency_key=True,
+    ),
+    ApiRouteSpec(
+        method="POST",
+        path="/eval/cutovers/rollback",
+        wave=3,
+        requires_idempotency_key=True,
+    ),
     # §6 Async Tasks (4)
     ApiRouteSpec(method="GET", path="/tasks"),
     ApiRouteSpec(method="GET", path="/tasks/{task_id}"),

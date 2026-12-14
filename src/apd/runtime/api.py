@@ -1,4 +1,4 @@
-"""Main API FastAPI application mounting all 58 Wave 2/3 `/api/v1` routes & timers."""
+"""Main API FastAPI application mounting all 65 Wave 2/3 `/api/v1` routes & timers."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from apd.maintenance import (
     should_run_daily_cleanup,
 )
 from apd.policy import ActorPrincipal
+from apd.quality import quality_router
 from apd.runtime.container import RuntimeContainer
 from apd.tasks import tasks_router
 from apd.templates import TemplateService, create_templates_router
@@ -115,7 +116,7 @@ def create_api_app(
     enable_timers: bool | None = None,
     bootstrap_on_startup: bool = True,
 ) -> FastAPI:
-    """Create the FastAPI application mounting all 58 Wave 2/3 `/api/v1` routes."""
+    """Create the FastAPI application mounting all 65 Wave 2/3 `/api/v1` routes."""
 
     @contextlib.asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
@@ -202,7 +203,7 @@ def create_api_app(
     def _filling_service(request: Request) -> FillingService:
         return _get_runtime_container(request).filling_service
 
-    # Mount all 58 Wave 2/3 `/api/v1` routes
+    # Mount all 65 Wave 2/3 `/api/v1` routes
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(
         create_ingest_router(
@@ -220,6 +221,7 @@ def create_api_app(
     )
     app.include_router(evaluation_router, prefix="/api/v1")
     app.include_router(dashboard_router, prefix="/api/v1")
+    app.include_router(quality_router, prefix="/api/v1")
     app.include_router(tasks_router, prefix="/api/v1")
 
     return app
