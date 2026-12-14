@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -15,6 +17,8 @@ from apd.contracts import (
     ApdContractError,
     ErrorCode,
     ObjectPurpose,
+    ParseIR,
+    ParseRequest,
     SensitivityLevel,
     SourceRef,
     SseEventType,
@@ -26,7 +30,10 @@ from apd.contracts import (
     TaskStage,
     TaskStatus,
 )
+from apd.filling import FillTaskRunner
+from apd.ingest import ParseTaskRunner
 from apd.maintenance import OrphanCleanupService, run_outbox_rescan_once
+from apd.parsing import LocalParserAdapter
 from apd.runtime.worker_eval import execute_eval_task_with_container
 from apd.storage import (
     OutboxDispatcher,
@@ -36,9 +43,20 @@ from apd.storage import (
     session_scope,
     sha256_hex,
 )
-from apd.storage.models import ObjectModel, TaskModel
+from apd.storage.models import (
+    DocumentModel,
+    FillFieldResultModel,
+    FillTaskModel,
+    ObjectModel,
+    ParseArtifactModel,
+    TaskModel,
+)
 from apd.tasks import TaskOutboxCoordinator
-from tests.integration.conftest import IntegrationHarness, make_text_pdf_bytes
+from tests.integration.conftest import (
+    IntegrationHarness,
+    make_fillable_template_pdf,
+    make_text_pdf_bytes,
+)
 
 pytestmark = pytest.mark.wave2
 
@@ -414,3 +432,406 @@ def test_heavy_compute_mutex_and_eval_yields_when_online_busy(
 
     # Drain online task so apd_test online queue returns to idle.
     h.drain_online_tasks()
+
+
+def test_parse_and_fill_long_task_lease_renewal_and_fencing_abort(
+    integration_harness: IntegrationHarness,
+) -> None:
+    """Blocker 3 regression: PARSE/FILL renew leases past TTL and abort on fencing conflict."""
+    h = integration_harness
+    op_headers = h.login_headers("user@local.dev")
+    admin_headers = h.login_headers("admin@local.dev")
+    suffix = uuid.uuid4().hex[:8]
+    legal_name = f"SYNTHETIC LEASE CORP {suffix}"
+    pdf_bytes = make_text_pdf_bytes([f"Legal Name: {legal_name}\nEIN: 00-1234567\nState: NY\n"])
+
+    # 1. Slow PARSE (>1s lease TTL) succeeds thanks to LeaseHeartbeat renewal
+    batch1_id, tasks1 = h.upload_and_seal_batch(
+        op_headers,
+        docs=[(f"lease_ok_{suffix}.pdf", "application/pdf", pdf_bytes)],
+        sensitivity=SensitivityLevel.NON_SENSITIVE,
+    )
+    parse_tid1 = tasks1[0]["task_id"]
+
+    class _SlowParserAdapter(LocalParserAdapter):
+        def __init__(
+            self,
+            object_store: Any,
+            *,
+            delay_seconds: float,
+            on_during_parse: Any = None,
+        ) -> None:
+            super().__init__(object_store)
+            self._delay_seconds = delay_seconds
+            self._on_during_parse = on_during_parse
+
+        def parse(self, request: ParseRequest) -> ParseIR:
+            time.sleep(self._delay_seconds)
+            if self._on_during_parse is not None:
+                self._on_during_parse()
+            return super().parse(request)
+
+    slow_parse_runner = ParseTaskRunner(
+        session_factory=h.container.session_factory,
+        task_store=h.container.task_store,
+        object_store=h.container.object_store,
+        parser_adapter=_SlowParserAdapter(h.container.object_store, delay_seconds=1.3),
+        lease_owner="worker-parse-slow",
+        lease_seconds=1,
+        renew_interval_seconds=0.2,
+    )
+    snap_p1 = slow_parse_runner.run_task(parse_tid1)
+    assert snap_p1 is not None and snap_p1.status == TaskStatus.SUCCEEDED
+
+    # 2. Stolen/fenced PARSE lease aborts BEFORE writing ParseArtifactModel or leaving IR object
+    batch2_id, tasks2 = h.upload_and_seal_batch(
+        op_headers,
+        docs=[(f"lease_fence_{suffix}.pdf", "application/pdf", pdf_bytes)],
+        sensitivity=SensitivityLevel.NON_SENSITIVE,
+    )
+    parse_tid2 = tasks2[0]["task_id"]
+
+    def _steal_parse_lease() -> None:
+        with session_scope(h.container.session_factory) as session:
+            row = session.get(TaskModel, uuid.UUID(parse_tid2))
+            assert row is not None
+            row.lease_owner = "rival-worker"
+            row.revision += 1
+
+    fenced_parse_runner = ParseTaskRunner(
+        session_factory=h.container.session_factory,
+        task_store=h.container.task_store,
+        object_store=h.container.object_store,
+        parser_adapter=_SlowParserAdapter(
+            h.container.object_store,
+            delay_seconds=0.35,
+            on_during_parse=_steal_parse_lease,
+        ),
+        lease_owner="worker-parse-stale",
+        lease_seconds=2,
+        renew_interval_seconds=0.1,
+    )
+    with pytest.raises(ApdContractError) as exc_p_fence:
+        fenced_parse_runner.run_task(parse_tid2)
+    assert exc_p_fence.value.code == ErrorCode.TASK_STATE_CONFLICT
+
+    with session_scope(h.container.session_factory) as session:
+        art = session.execute(
+            sa.select(ParseArtifactModel).where(
+                ParseArtifactModel.parse_task_id == uuid.UUID(parse_tid2)
+            )
+        ).scalar_one_or_none()
+        assert art is None
+        doc2 = session.execute(
+            sa.select(DocumentModel).where(DocumentModel.batch_id == uuid.UUID(batch2_id))
+        ).scalar_one()
+        assert doc2.page_count is None
+
+    # Clean up batch2 task state so online queue is idle
+    with session_scope(h.container.session_factory) as session:
+        t2 = session.get(TaskModel, uuid.UUID(parse_tid2))
+        if t2 is not None:
+            t2.status = TaskStatus.CANCELLED.value
+            t2.lease_owner = None
+            t2.lease_until = None
+
+    # 3. Slow FILL (>1s lease TTL) succeeds via LeaseHeartbeat renewal
+    tpl_id, _ = h.create_and_publish_template(
+        admin_headers,
+        template_key=f"lease-tpl-{suffix}",
+        pdf_bytes=make_fillable_template_pdf([("f_legal", "Legal Name", True)]),
+        field_mappings={
+            "f_legal": {
+                "field_paths": ["company.legal_name"],
+                "transform_id": "identity",
+                "required": True,
+                "mapping_status": "APPROVED",
+            }
+        },
+    )
+    r_fill1 = h.client.post(
+        "/api/v1/fill-tasks",
+        headers={**op_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"batch_id": batch1_id, "template_id": tpl_id},
+    )
+    assert r_fill1.status_code == 202
+    fill_tid1 = r_fill1.json()["data"]["task_id"]
+
+    class _SlowFillRunner(FillTaskRunner):
+        def __init__(self, *args: Any, delay_seconds: float, on_render: Any = None, **kwargs: Any):
+            super().__init__(*args, **kwargs)
+            self._delay_seconds = delay_seconds
+            self._on_render = on_render
+
+        def _render_with_optional_permit(
+            self, pdf_engine: Any, tpl_source: Any, fill_plan: Any
+        ) -> Any:
+            time.sleep(self._delay_seconds)
+            if self._on_render is not None:
+                self._on_render()
+            return super()._render_with_optional_permit(pdf_engine, tpl_source, fill_plan)
+
+    slow_fill_runner = _SlowFillRunner(
+        session_factory=h.container.session_factory,
+        task_store=h.container.task_store,
+        object_store=h.container.object_store,
+        settings=h.container.storage_settings,
+        delay_seconds=1.3,
+        lease_owner="worker-fill-slow",
+        lease_seconds=1,
+        renew_interval_seconds=0.2,
+    )
+    snap_f1 = slow_fill_runner.run_task(fill_tid1)
+    assert snap_f1 is not None and snap_f1.status == TaskStatus.SUCCEEDED
+
+    # 4. Stolen/fenced FILL lease aborts cleanly with zero dirty FillFieldResultModel & zero PDF
+    r_fill2 = h.client.post(
+        "/api/v1/fill-tasks",
+        headers={**op_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"batch_id": batch1_id, "template_id": tpl_id},
+    )
+    assert r_fill2.status_code == 202
+    fill_tid2 = r_fill2.json()["data"]["task_id"]
+
+    def _steal_fill_lease() -> None:
+        with session_scope(h.container.session_factory) as session:
+            row = session.get(TaskModel, uuid.UUID(fill_tid2))
+            assert row is not None
+            row.lease_owner = "rival-fill-worker"
+            row.revision += 1
+
+    with session_scope(h.container.session_factory) as session:
+        obj_count_before = session.execute(
+            sa.select(sa.func.count()).select_from(ObjectModel)
+        ).scalar_one()
+
+    fenced_fill_runner = _SlowFillRunner(
+        session_factory=h.container.session_factory,
+        task_store=h.container.task_store,
+        object_store=h.container.object_store,
+        settings=h.container.storage_settings,
+        delay_seconds=0.35,
+        on_render=_steal_fill_lease,
+        lease_owner="worker-fill-stale",
+        lease_seconds=2,
+        renew_interval_seconds=0.1,
+    )
+    with pytest.raises(ApdContractError) as exc_f_fence:
+        fenced_fill_runner.run_task(fill_tid2)
+    assert exc_f_fence.value.code == ErrorCode.TASK_STATE_CONFLICT
+
+    with session_scope(h.container.session_factory) as session:
+        obj_count_after = session.execute(
+            sa.select(sa.func.count()).select_from(ObjectModel)
+        ).scalar_one()
+        assert obj_count_after == obj_count_before
+        fill_row2 = session.get(FillTaskModel, uuid.UUID(fill_tid2))
+        assert fill_row2 is not None
+        assert fill_row2.pdf_object_id is None
+        assert fill_row2.report_object_id is None
+        res_cnt = session.execute(
+            sa.select(sa.func.count())
+            .select_from(FillFieldResultModel)
+            .where(FillFieldResultModel.fill_task_id == uuid.UUID(fill_tid2))
+        ).scalar_one()
+        assert res_cnt == 0
+        t_f2 = session.get(TaskModel, uuid.UUID(fill_tid2))
+        if t_f2 is not None:
+            t_f2.status = TaskStatus.CANCELLED.value
+            t_f2.lease_owner = None
+            t_f2.lease_until = None
+
+
+def test_fill_credential_and_render_failure_zero_object_store_residue(
+    integration_harness: IntegrationHarness,
+) -> None:
+    """Blocker 4 regression: credential leak, render failure & commit failure leave zero PDFs."""
+    h = integration_harness
+    op_headers = h.login_headers("user@local.dev")
+    admin_headers = h.login_headers("admin@local.dev")
+    suffix = uuid.uuid4().hex[:8]
+    legal_name = f"SYNTHETIC RESIDUE CO {suffix}"
+    pdf_bytes = make_text_pdf_bytes([f"Legal Name: {legal_name}\nEIN: 00-5555555\n"])
+
+    batch_id, _ = h.upload_and_seal_batch(
+        op_headers,
+        docs=[(f"res_{suffix}.pdf", "application/pdf", pdf_bytes)],
+        sensitivity=SensitivityLevel.NON_SENSITIVE,
+    )
+    h.drain_online_tasks()
+
+    tpl_id, _ = h.create_and_publish_template(
+        admin_headers,
+        template_key=f"res-tpl-{suffix}",
+        pdf_bytes=make_fillable_template_pdf(
+            [
+                ("f_legal", "Legal Name", True),
+                ("f_note", "Service Note", False),
+            ]
+        ),
+        field_mappings={
+            "f_legal": {
+                "field_paths": ["company.legal_name"],
+                "transform_id": "identity",
+                "required": True,
+                "mapping_status": "APPROVED",
+            }
+        },
+    )
+
+    # 1. Credential leak detected in rendered output/report -> zero PDF AND zero report stored!
+    r_cred = h.client.post(
+        "/api/v1/fill-tasks",
+        headers={**op_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"batch_id": batch_id, "template_id": tpl_id},
+    )
+    assert r_cred.status_code == 202
+    cred_tid = r_cred.json()["data"]["task_id"]
+
+    class _LeakyRenderFillRunner(FillTaskRunner):
+        def _render_with_optional_permit(
+            self, pdf_engine: Any, tpl_source: Any, fill_plan: Any
+        ) -> Any:
+            res = super()._render_with_optional_permit(pdf_engine, tpl_source, fill_plan)
+            leaked_token = "sk-" + "SyntheticSecretToken999999"
+            if res.field_results:
+                res.field_results[0] = res.field_results[0].model_copy(
+                    update={"output_value": leaked_token}
+                )
+            return res
+
+    with session_scope(h.container.session_factory) as session:
+        objs_before_cred = session.execute(
+            sa.select(sa.func.count()).select_from(ObjectModel)
+        ).scalar_one()
+
+    cred_runner = _LeakyRenderFillRunner(
+        session_factory=h.container.session_factory,
+        task_store=h.container.task_store,
+        object_store=h.container.object_store,
+        settings=h.container.storage_settings,
+    )
+    snap_cred = cred_runner.run_task(cred_tid)
+    assert snap_cred is not None
+    assert snap_cred.status == TaskStatus.FAILED
+    assert snap_cred.error_code == ErrorCode.POLICY_EGRESS_DENIED
+
+    with session_scope(h.container.session_factory) as session:
+        objs_after_cred = session.execute(
+            sa.select(sa.func.count()).select_from(ObjectModel)
+        ).scalar_one()
+        assert objs_after_cred == objs_before_cred
+        fill_cred = session.get(FillTaskModel, uuid.UUID(cred_tid))
+        assert fill_cred is not None
+        assert fill_cred.pdf_object_id is None
+        assert fill_cred.report_object_id is None
+
+    # 2. Render verification failure -> zero PDF object stored (only report), download 409
+    r_render_fail = h.client.post(
+        "/api/v1/fill-tasks",
+        headers={**op_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"batch_id": batch_id, "template_id": tpl_id},
+    )
+    assert r_render_fail.status_code == 202
+    rf_tid = r_render_fail.json()["data"]["task_id"]
+
+    class _FailedRenderFillRunner(FillTaskRunner):
+        def _render_with_optional_permit(
+            self, pdf_engine: Any, tpl_source: Any, fill_plan: Any
+        ) -> Any:
+            res = super()._render_with_optional_permit(pdf_engine, tpl_source, fill_plan)
+            return res.model_copy(
+                update={
+                    "render_check": res.render_check.model_copy(
+                        update={"failed_count": 1, "verified_count": 0}
+                    )
+                }
+            )
+
+    with session_scope(h.container.session_factory) as session:
+        pdf_objs_before = session.execute(
+            sa.select(sa.func.count())
+            .select_from(ObjectModel)
+            .where(ObjectModel.purpose == ObjectPurpose.PDF.value)
+        ).scalar_one()
+
+    rf_runner = _FailedRenderFillRunner(
+        session_factory=h.container.session_factory,
+        task_store=h.container.task_store,
+        object_store=h.container.object_store,
+        settings=h.container.storage_settings,
+    )
+    snap_rf = rf_runner.run_task(rf_tid)
+    assert snap_rf is not None
+    assert snap_rf.status == TaskStatus.FAILED
+    assert snap_rf.error_code == ErrorCode.PDF_VERIFY_FAILED
+
+    with session_scope(h.container.session_factory) as session:
+        pdf_objs_after = session.execute(
+            sa.select(sa.func.count())
+            .select_from(ObjectModel)
+            .where(ObjectModel.purpose == ObjectPurpose.PDF.value)
+        ).scalar_one()
+        assert pdf_objs_after == pdf_objs_before
+        fill_rf = session.get(FillTaskModel, uuid.UUID(rf_tid))
+        assert fill_rf is not None
+        assert fill_rf.pdf_object_id is None
+
+    assert (
+        h.client.post(
+            f"/api/v1/fill-tasks/{rf_tid}/download",
+            headers={**op_headers, "Idempotency-Key": str(uuid.uuid4())},
+            json={"purpose": "MUST_FAIL"},
+        ).status_code
+        == 409
+    )
+
+    # 3. Post-upload DB commit failure -> uploaded PDF + report are deleted from MinIO & PG
+    r_abort = h.client.post(
+        "/api/v1/fill-tasks",
+        headers={**op_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"batch_id": batch_id, "template_id": tpl_id},
+    )
+    assert r_abort.status_code == 202
+    abort_tid = r_abort.json()["data"]["task_id"]
+
+    class _AbortOnCommitTaskStore:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def commit(self, snapshot: Any, events: Any, **kwargs: Any) -> Any:
+            if snapshot.stage == TaskStage.STORE:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Simulated commit conflict after object upload",
+                )
+            return self._inner.commit(snapshot, events, **kwargs)
+
+    with session_scope(h.container.session_factory) as session:
+        objs_before_abort = session.execute(
+            sa.select(sa.func.count()).select_from(ObjectModel)
+        ).scalar_one()
+
+    abort_runner = FillTaskRunner(
+        session_factory=h.container.session_factory,
+        task_store=_AbortOnCommitTaskStore(h.container.task_store),  # type: ignore[arg-type]
+        object_store=h.container.object_store,
+        settings=h.container.storage_settings,
+    )
+    with pytest.raises(ApdContractError) as exc_abort:
+        abort_runner.run_task(abort_tid)
+    assert exc_abort.value.code == ErrorCode.TASK_STATE_CONFLICT
+
+    with session_scope(h.container.session_factory) as session:
+        objs_after_abort = session.execute(
+            sa.select(sa.func.count()).select_from(ObjectModel)
+        ).scalar_one()
+        assert objs_after_abort == objs_before_abort
+        t_ab = session.get(TaskModel, uuid.UUID(abort_tid))
+        if t_ab is not None:
+            t_ab.status = TaskStatus.CANCELLED.value
+            t_ab.lease_owner = None
+            t_ab.lease_until = None

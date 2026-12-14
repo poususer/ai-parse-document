@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session, sessionmaker
@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from apd.contracts import (
     ApdContractError,
     AuditAction,
+    CoverageStrategy,
     DefaultRuleSpec,
     ErrorCode,
     ErrorEventData,
@@ -25,15 +26,20 @@ from apd.contracts import (
     EvalBudget,
     EvalCoverage,
     EvalProgressEventData,
+    EvalReport,
+    EvidenceRef,
     FixedPipelineConfig,
     GateMode,
     GateStatus,
     IRRef,
+    JudgeEvaluationRequest,
+    JudgeEvaluationResult,
     LlmEvalItem,
     LlmEvalMode,
     LlmMatrixItem,
     MappingStatus,
     MaskingMode,
+    MetricValue,
     ModelBudget,
     ModelGateway,
     ModelPurpose,
@@ -49,12 +55,15 @@ from apd.contracts import (
     ParseRoute,
     PdfEngine,
     ProfileRequest,
+    QualityGatePolicy,
+    QualityGatePriorCheck,
     RuleSnapshot,
     SensitivityLevel,
     SourceRef,
     StorageBucket,
     TaskContext,
     TaskEventData,
+    TaskKind,
     TaskSnapshot,
     TaskStage,
     TaskStatus,
@@ -76,6 +85,7 @@ from apd.evaluation.metrics import (
     ParserSampleOutcome,
     aggregate_llm_metrics,
     aggregate_parser_metrics,
+    compute_llm_total_score,
     compute_online_rule_breakdown,
     evaluate_llm_prediction_against_sample,
 )
@@ -92,6 +102,9 @@ from apd.parsing import LocalParserAdapter
 from apd.pdf import LocalPdfEngine
 from apd.policy import enforce_eval_judge_egress
 from apd.profiles import DefaultProfileService, InMemoryCompanyDirectory, InMemoryIRStore
+
+if TYPE_CHECKING:
+    from apd.quality import LocalQualityGateService
 from apd.storage import (
     AuditLogRepository,
     PostgresTaskStore,
@@ -1109,8 +1122,74 @@ class ParserEvalRunner:
             )
 
 
+_KEY_NUMBER_PATHS: frozenset[str] = frozenset(
+    {
+        "company.ein",
+        "importer.cbp_number",
+        "company.registration_number",
+    }
+)
+
+
+def _llm_report_data_to_eval_report(data: LlmEvalReportData) -> EvalReport:
+    def _mv(
+        detail: dict[str, Any],
+        key: str,
+        fallback_val: float | None,
+    ) -> MetricValue | None:
+        raw = detail.get(key)
+        if isinstance(raw, dict):
+            return MetricValue.model_validate(raw)
+        if fallback_val is not None:
+            return MetricValue(numerator=fallback_val, denominator=1.0, value=fallback_val)
+        return None
+
+    items: list[LlmEvalItem] = []
+    for it in data.items:
+        detail = dict(it.metrics_detail or {})
+        items.append(
+            LlmEvalItem(
+                combination_key=it.combination_key,
+                parser_version=it.parser_version,
+                prompt_version=it.prompt_version,
+                model_name=it.model_name,
+                purpose=it.purpose,
+                rule_score=it.rule_score,
+                golden_score=it.golden_score,
+                judge_score=it.judge_score,
+                total_score=it.total_score,
+                exact_match=_mv(detail, "exact_match", it.exact_match),
+                normalized_match=_mv(detail, "normalized_match", it.normalized_match),
+                abstention_precision=_mv(detail, "abstention_precision", it.abstention_precision),
+                hallucination_rate=_mv(detail, "hallucination_rate", it.hallucination_rate),
+                grounding_accuracy=_mv(detail, "grounding_accuracy", it.grounding_accuracy),
+                input_tokens=it.input_tokens,
+                output_tokens=it.output_tokens,
+                p95_ms=it.p95_ms,
+                cost=it.cost,
+                currency=it.currency,
+                gate_status=it.gate_status,
+                reasons=list(it.reasons),
+            )
+        )
+    return EvalReport(
+        task_id=data.task_id,
+        eval_kind=TaskKind.LLM_EVAL,
+        status=data.status,
+        gate_mode=data.gate_mode,
+        gate_status=data.gate_status,
+        total_score=data.total_score,
+        coverage=data.coverage,
+        llm_items=items,
+        gate_verdict=data.gate_verdict,
+        total_cost=data.total_cost,
+        currency=data.currency,
+        reasons=list(data.reasons),
+    )
+
+
 class LlmEvalRunner:
-    """Executes queued `LLM_EVAL` offline 3D regression tasks (`REPORT_ONLY`)."""
+    """Executes queued `LLM_EVAL` offline 3D regression tasks with Quality Gate."""
 
     def __init__(
         self,
@@ -1123,6 +1202,9 @@ class LlmEvalRunner:
         external_parser_adapter: ParserAdapter | None = None,
         external_parser_versions: set[str] | None = None,
         allow_external_judge: bool = False,
+        quality_gate_service: LocalQualityGateService | None = None,
+        judge_model_alias: str = "judge-default",
+        judge_prompt_version: str = "judge@1",
         audit_repo: AuditLogRepository | None = None,
         lease_owner: str = "worker-eval-llm",
         lease_seconds: int = 300,
@@ -1140,6 +1222,9 @@ class LlmEvalRunner:
         self._external_parser = external_parser_adapter
         self._external_parser_versions = external_parser_versions or set()
         self._allow_external_judge = allow_external_judge
+        self._quality_gate_service = quality_gate_service
+        self._judge_model_alias = judge_model_alias
+        self._judge_prompt_version = judge_prompt_version
         self._audit_repo = audit_repo or AuditLogRepository()
         self._lease_owner = lease_owner
         self._lease_seconds = lease_seconds
@@ -1147,6 +1232,14 @@ class LlmEvalRunner:
 
     def run_task(self, task_id: str) -> TaskSnapshot | None:
         """Claim and execute a queued LLM_EVAL REGRESSION task; returns None if claim missed."""
+        from apd.quality import (
+            BlindJudgeEvaluator,
+            PostgresQualityRepository,
+            QualityGateEvaluator,
+            apply_judge_results_to_llm_item,
+            resolve_gate_policy_in_session,
+        )
+
         lease_until = datetime.now(UTC) + timedelta(seconds=self._lease_seconds)
         claimed = self._task_store.claim(task_id, self._lease_owner, lease_until)
         if claimed is None:
@@ -1201,7 +1294,29 @@ class LlmEvalRunner:
                 .all()
             )
             matrix = [LlmMatrixItem.model_validate(item) for item in run_row.matrix]
-            gate_policy = dict(run_row.gate_policy or {})
+            gate_policy_raw = dict(run_row.gate_policy or {})
+            raw_policy_version = str(
+                gate_policy_raw.get("policy_version")
+                or gate_policy_raw.get("version")
+                or "wave2-report-only@1"
+            )
+            raw_mode_str = gate_policy_raw.get("mode")
+            expected_mode = (
+                GateMode.ENFORCE if raw_mode_str == GateMode.ENFORCE.value else None
+            )
+            try:
+                resolved_policy: QualityGatePolicy = resolve_gate_policy_in_session(
+                    session,
+                    raw_policy_version,
+                    expected_mode=expected_mode,
+                )
+            except ApdContractError as exc:
+                return lease.commit_events(
+                    status=TaskStatus.FAILED,
+                    stage=TaskStage.VALIDATE,
+                    error_code=exc.code,
+                    errors=exc.errors,
+                )
             baseline_run_id = str(run_row.baseline_run_id) if run_row.baseline_run_id else None
             baseline_report_obj_id: uuid.UUID | None = None
             if run_row.baseline_run_id is not None:
@@ -1212,6 +1327,9 @@ class LlmEvalRunner:
             task_row = session.get(TaskModel, task_uuid)
             snapshot_meta = dict(task_row.snapshot or {}) if task_row else {}
             budget = EvalBudget.model_validate(snapshot_meta.get("budget") or {})
+            run_allow_judge = self._allow_external_judge or bool(
+                snapshot_meta.get("allow_external_judge", False)
+            )
 
             sample_specs: list[EvalSampleSpec] = []
             inputs_by_sample: dict[str, list[tuple[str, SourceRef]]] = {}
@@ -1252,7 +1370,7 @@ class LlmEvalRunner:
         try:
             enforce_eval_judge_egress(
                 max_sens,
-                allow_external_judge=self._allow_external_judge,
+                allow_external_judge=run_allow_judge,
                 ref_id=task_id,
             )
         except ApdContractError as exc:
@@ -1296,6 +1414,27 @@ class LlmEvalRunner:
         total_failed = 0
         total_cost = Decimal("0.000000")
         calls_used = 0
+        ungrounded_key_number_count = 0
+        all_judge_results: list[JudgeEvaluationResult] = []
+        blind_judge: BlindJudgeEvaluator | None = None
+        if (
+            run_allow_judge
+            and max_sens == SensitivityLevel.NON_SENSITIVE
+            and self._model_gateway is not None
+            and purpose in {ModelPurpose.CLASSIFY, ModelPurpose.EXTRACT, ModelPurpose.MAP}
+        ):
+            if (
+                self._quality_gate_service is not None
+                and self._quality_gate_service.judge_evaluator._model_gateway
+                is self._model_gateway
+            ):
+                blind_judge = self._quality_gate_service.judge_evaluator
+            else:
+                blind_judge = BlindJudgeEvaluator(
+                    model_gateway=self._model_gateway,
+                    model_alias=self._judge_model_alias,
+                    prompt_version=self._judge_prompt_version,
+                )
 
         for combo in matrix:
             combo_key = (
@@ -1303,6 +1442,7 @@ class LlmEvalRunner:
                 f"{combo.model_name}|{combo.purpose.value}"
             )
             outcomes_by_sample: dict[str, LlmSampleOutcome] = {}
+            combo_judge_results: list[JudgeEvaluationResult] = []
             is_ext_parser = _is_external_parser(
                 combo.parser_version, self._external_parser_versions
             )
@@ -1385,6 +1525,82 @@ class LlmEvalRunner:
                 outcomes_by_sample[sample.sample_id] = outcome
                 if not outcome.succeeded:
                     failed_units += 1
+                else:
+                    for path, pred_val in outcome.predictions.items():
+                        if (
+                            path in _KEY_NUMBER_PATHS
+                            and pred_val is not None
+                            and not outcome.evidence_supported.get(path, True)
+                        ):
+                            ungrounded_key_number_count += 1
+
+                sample_judge_res: JudgeEvaluationResult | None = None
+                if (
+                    blind_judge is not None
+                    and outcome.succeeded
+                    and res_obj is not None
+                    and req_obj is not None
+                    and sample.sensitivity_level == SensitivityLevel.NON_SENSITIVE
+                ):
+                    approved_ev: list[EvidenceRef] = [
+                        ev for cand in res_obj.candidates for ev in cand.evidence
+                    ]
+                    if not approved_ev:
+                        for doc_id_key, allowed_items in sample.allowed_evidence.items():
+                            for item in allowed_items:
+                                approved_ev.append(
+                                    EvidenceRef(
+                                        doc_id=str(item.get("doc_id") or doc_id_key),
+                                        page=int(item.get("page") or 1),
+                                        evidence_snippet=item.get("snippet"),
+                                    )
+                                )
+                    if not approved_ev:
+                        fallback_doc = (
+                            inputs_by_sample[sample.sample_id][0][0]
+                            if inputs_by_sample[sample.sample_id]
+                            else sample.sample_id
+                        )
+                        approved_ev = [
+                            EvidenceRef(
+                                doc_id=fallback_doc,
+                                page=1,
+                                evidence_snippet="IR_VERIFIED_EVIDENCE",
+                            )
+                        ]
+                    cand_out: dict[str, Any] = {
+                        cand.field_path: cand.value for cand in res_obj.candidates
+                    } or dict(res_obj.structured_output)
+                    try:
+                        sample_judge_res = blind_judge.evaluate_judge(
+                            JudgeEvaluationRequest(
+                                judge_request_id=f"jreq-{uuid.uuid4().hex[:12]}",
+                                run_id=task_id,
+                                target_call_id=str(call_uuid),
+                                target_purpose=combo.purpose,  # type: ignore[arg-type]
+                                sensitivity_level=SensitivityLevel.NON_SENSITIVE,
+                                source_refs=list(req_obj.source_refs),
+                                candidate_alias=f"slot-{combo.model_name}",
+                                prompt_text=(
+                                    f"Evaluate {combo.purpose.value} outputs for "
+                                    f"sample {sample.sample_ref}."
+                                ),
+                                approved_evidence=approved_ev,
+                                candidate_output=cand_out,
+                                allow_external_egress=True,
+                            )
+                        )
+                        combo_judge_results.append(sample_judge_res)
+                        all_judge_results.append(sample_judge_res)
+                    except ApdContractError as j_exc:
+                        errors.append(
+                            ErrorItem(
+                                scope=ErrorScope.SAMPLE,
+                                ref_id=sample.sample_id,
+                                code=j_exc.code,
+                                retryable=False,
+                            )
+                        )
 
                 # Compute per-sample R, G, total_score and persist ModelCall + LlmEvalScore
                 sample_item, _ = aggregate_llm_metrics(
@@ -1399,7 +1615,8 @@ class LlmEvalRunner:
                 )
                 s_rule = sample_item.rule_score if sample_item.rule_score is not None else 0.0
                 s_gold = sample_item.golden_score
-                s_total = sample_item.total_score
+                s_judge = sample_judge_res.judge_score if sample_judge_res is not None else None
+                s_total = compute_llm_total_score(s_rule, s_gold, s_judge)
                 score_details = {
                     "purpose": combo.purpose.value,
                     "parser_version": combo.parser_version,
@@ -1419,6 +1636,12 @@ class LlmEvalRunner:
                     "hallucination_rate": _metric_to_dict(sample_item.hallucination_rate),
                     "grounding_accuracy": _metric_to_dict(sample_item.grounding_accuracy),
                 }
+                if sample_judge_res is not None:
+                    score_details["judge"] = {
+                        "judge_call_id": sample_judge_res.judge_call_id,
+                        "judge_score": sample_judge_res.judge_score,
+                        "rubric_version": sample_judge_res.rubric_version,
+                    }
 
                 with session_scope(self._session_factory) as session:
                     prompt_row = _ensure_prompt_row(
@@ -1504,16 +1727,27 @@ class LlmEvalRunner:
                     session.add(call_row)
                     session.flush()
 
+                    judge_call_uuid: uuid.UUID | None = None
+                    if sample_judge_res is not None:
+                        try:
+                            cand_juuid = uuid.UUID(sample_judge_res.judge_call_id)
+                            if session.get(ModelCallModel, cand_juuid) is not None:
+                                judge_call_uuid = cand_juuid
+                        except ValueError:
+                            judge_call_uuid = None
+
                     session.add(
                         LlmEvalScoreModel(
                             run_id=task_uuid,
                             sample_id=uuid.UUID(sample.sample_id),
                             call_id=call_uuid,
-                            judge_call_id=None,
+                            judge_call_id=judge_call_uuid,
                             combination_key=combo_key,
                             rule_score=Decimal(str(s_rule)),
                             golden_score=Decimal(str(s_gold)) if s_gold is not None else None,
-                            judge_score=None,
+                            judge_score=(
+                                Decimal(str(s_judge)) if s_judge is not None else None
+                            ),
                             total_score=Decimal(str(s_total)) if s_total is not None else None,
                             details=score_details,
                             error_code=err_code.value if err_code else None,
@@ -1559,6 +1793,16 @@ class LlmEvalRunner:
                 outcomes_by_sample=outcomes_by_sample,
                 has_gold=True,
             )
+            target_strategy = (
+                CoverageStrategy.FULL_THREE_LAYER
+                if combo_judge_results
+                else resolved_policy.coverage_strategy
+            )
+            agg_item = apply_judge_results_to_llm_item(
+                agg_item,
+                combo_judge_results,
+                coverage_strategy=target_strategy,
+            )
             llm_items.append(agg_item)
             report_items.append(
                 LlmReportItemView(
@@ -1569,7 +1813,7 @@ class LlmEvalRunner:
                     purpose=agg_item.purpose,
                     rule_score=agg_item.rule_score,
                     golden_score=agg_item.golden_score,
-                    judge_score=None,
+                    judge_score=agg_item.judge_score,
                     total_score=agg_item.total_score,
                     exact_match=agg_item.exact_match.value if agg_item.exact_match else None,
                     normalized_match=(
@@ -1591,7 +1835,7 @@ class LlmEvalRunner:
                     p95_ms=agg_item.p95_ms,
                     cost=agg_item.cost,
                     currency=agg_item.currency,
-                    gate_status=GateStatus.NOT_APPLICABLE,
+                    gate_status=GateStatus.PENDING,
                     reasons=list(agg_item.reasons),
                     metrics_detail={
                         "exact_match": _metric_to_dict(agg_item.exact_match),
@@ -1611,7 +1855,8 @@ class LlmEvalRunner:
             min(valid_scores) if len(valid_scores) == len(llm_items) and valid_scores else None
         )
         baseline_delta: dict[str, float | None] = {}
-        if baseline_report_obj_id is not None and run_total_score is not None:
+        baseline_eval_report: EvalReport | None = None
+        if baseline_report_obj_id is not None:
             with session_scope(self._session_factory) as session:
                 base_obj = session.get(ObjectModel, baseline_report_obj_id)
                 if base_obj is not None:
@@ -1626,7 +1871,8 @@ class LlmEvalRunner:
                     base_data = LlmEvalReportData.model_validate(
                         json.loads(self._object_store.open_version(base_ref).decode("utf-8"))
                     )
-                    if base_data.total_score is not None:
+                    baseline_eval_report = _llm_report_data_to_eval_report(base_data)
+                    if run_total_score is not None and base_data.total_score is not None:
                         baseline_delta["total_score"] = round(
                             run_total_score - base_data.total_score, 3
                         )
@@ -1636,17 +1882,141 @@ class LlmEvalRunner:
             paired=total_paired,
             failed=total_failed,
         )
-        reasons = ["WAVE2_REPORT_ONLY", "WAVE3_JUDGE_DISABLED"]
+
+        # Evaluate QualityGateVerdict via QualityGateEvaluator (no hardcoded stub).
+        if resolved_policy.coverage_strategy == CoverageStrategy.RULE_ONLY:
+            required_layers_ok = bool(llm_items) and all(
+                it.rule_score is not None for it in llm_items
+            )
+        elif resolved_policy.coverage_strategy == CoverageStrategy.RULE_AND_GOLDEN:
+            required_layers_ok = bool(llm_items) and all(
+                it.rule_score is not None and it.golden_score is not None for it in llm_items
+            )
+        else:
+            required_layers_ok = bool(llm_items) and all(
+                it.rule_score is not None
+                and it.golden_score is not None
+                and it.judge_score is not None
+                for it in llm_items
+            )
+
+        blind_judge_completed = bool(all_judge_results) and all(
+            it.judge_score is not None for it in llm_items
+        )
+        observed_critical_counts = [
+            int(
+                max(
+                    0.0,
+                    (it.normalized_match.denominator or 0.0)
+                    - (it.abstention_precision.denominator or 0.0),
+                )
+            )
+            if it.normalized_match is not None and it.abstention_precision is not None
+            else 0
+            for it in llm_items
+        ]
+        observed_abstention_counts = [
+            int(it.abstention_precision.denominator or 0.0)
+            if it.abstention_precision is not None
+            else 0
+            for it in llm_items
+        ]
+        missing_denoms: list[str] = []
+        if resolved_policy.coverage_strategy in {
+            CoverageStrategy.RULE_AND_GOLDEN,
+            CoverageStrategy.FULL_THREE_LAYER,
+        }:
+            for it in llm_items:
+                for m_name, m_val in (
+                    ("normalized_match", it.normalized_match),
+                    ("abstention_precision", it.abstention_precision),
+                    ("grounding_accuracy", it.grounding_accuracy),
+                ):
+                    if (m_val is None or not m_val.applicable) and m_name not in missing_denoms:
+                        missing_denoms.append(m_name)
+
+        prior_check = QualityGatePriorCheck(
+            regression_tasks_all_succeeded=(
+                final_status == TaskStatus.SUCCEEDED and total_failed == 0
+            ),
+            required_layers_present=required_layers_ok,
+            baseline_present=baseline_eval_report is not None,
+            blind_judge_completed=blind_judge_completed,
+            min_observed_critical_field_count=(
+                min(observed_critical_counts) if observed_critical_counts else 0
+            ),
+            observed_abstention_count=(
+                min(observed_abstention_counts) if observed_abstention_counts else 0
+            ),
+            missing_denominator_metrics=missing_denoms,
+            unauthorized_egress_detected=any(
+                err.code
+                in {ErrorCode.POLICY_EGRESS_DENIED, ErrorCode.POLICY_SENSITIVE_EXTERNAL_PARSE}
+                for err in errors
+            ),
+            ungrounded_key_number_count=ungrounded_key_number_count,
+        )
+        eval_report = EvalReport(
+            task_id=task_id,
+            eval_kind=TaskKind.LLM_EVAL,
+            status=final_status,
+            gate_mode=resolved_policy.mode,
+            coverage_strategy=resolved_policy.coverage_strategy,
+            total_score=run_total_score,
+            coverage=EvalCoverage(
+                attempted=total_attempted,
+                paired=total_paired,
+                failed=total_failed,
+            ),
+            llm_items=llm_items,
+            total_cost=total_cost,
+            currency=budget.currency,
+            errors=errors,
+        )
+        if self._quality_gate_service is not None:
+            verdict = self._quality_gate_service.evaluate_gate(
+                eval_report,
+                resolved_policy,
+                prior_check,
+                baseline=baseline_eval_report,
+                eval_mode=LlmEvalMode.REGRESSION,
+            )
+        else:
+            verdict = QualityGateEvaluator().evaluate_gate(
+                eval_report,
+                resolved_policy,
+                prior_check,
+                baseline=baseline_eval_report,
+                eval_mode=LlmEvalMode.REGRESSION,
+            )
+            PostgresQualityRepository(
+                self._session_factory, audit_repo=self._audit_repo
+            ).record_verdict(verdict)
+
+        for r_item in report_items:
+            r_item.gate_status = verdict.gate_status
+
+        reasons: list[str] = [
+            "BLIND_JUDGE_EXECUTED" if blind_judge_completed else "EXTERNAL_JUDGE_NOT_ENABLED"
+        ]
+        for r in (
+            *verdict.hard_failure_reasons,
+            *verdict.threshold_failure_reasons,
+            *verdict.insufficient_reasons,
+        ):
+            if r not in reasons:
+                reasons.append(r)
         if total_failed > 0:
             reasons.append("SAMPLE_FAILURES_INCLUDED_AS_ZERO")
 
+        resolved_policy_dict = resolved_policy.model_dump(mode="json")
         report_data = LlmEvalReportData(
             task_id=task_id,
             mode=LlmEvalMode.REGRESSION,
             status=final_status,
-            gate_mode=GateMode.REPORT_ONLY,
-            gate_status=GateStatus.NOT_APPLICABLE,
-            gate_policy=gate_policy,
+            gate_mode=verdict.gate_mode,
+            gate_status=verdict.gate_status,
+            gate_policy=resolved_policy_dict,
             total_score=run_total_score,
             baseline_run_id=baseline_run_id,
             baseline_delta=baseline_delta,
@@ -1664,6 +2034,7 @@ class LlmEvalRunner:
                 }
             },
             items=report_items,
+            gate_verdict=verdict,
             reasons=reasons,
         )
         report_bytes = report_data.model_dump_json().encode("utf-8")
@@ -1682,7 +2053,8 @@ class LlmEvalRunner:
                 sa.update(LlmEvalRunModel)
                 .where(LlmEvalRunModel.task_id == task_uuid)
                 .values(
-                    gate_status=GateStatus.NOT_APPLICABLE.value,
+                    gate_policy=resolved_policy_dict,
+                    gate_status=verdict.gate_status.value,
                     total_score=(
                         Decimal(str(run_total_score)) if run_total_score is not None else None
                     ),
@@ -1697,10 +2069,12 @@ class LlmEvalRunner:
                 resource_id=task_uuid,
                 sensitivity_level=max_sens.value,
                 decision="ALLOW",
-                reason_code="REPORT_ONLY",
+                reason_code=verdict.gate_status.value,
                 context={
                     "mode": LlmEvalMode.REGRESSION.value,
-                    "gate_status": GateStatus.NOT_APPLICABLE.value,
+                    "gate_mode": verdict.gate_mode.value,
+                    "gate_status": verdict.gate_status.value,
+                    "can_cutover": verdict.can_cutover,
                     "total_score": run_total_score,
                 },
             )

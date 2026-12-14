@@ -13,6 +13,9 @@ from pydantic import ValidationError
 
 from apd.contracts import (
     ApdContractError,
+    ErrorCode,
+    ErrorItem,
+    ErrorScope,
     EvidenceRef,
     FeedbackReviewRequest,
     FeedbackReviewResult,
@@ -130,16 +133,27 @@ def _ingest_export_input(service: LocalFeedbackService, input_path: Path) -> Non
 
     for pending_raw in raw.get("pending_corrections", []):
         pending = PendingCorrectionRecord.model_validate(pending_raw)
-        if (
-            pending.review_status == ReviewStatus.APPROVED
-            and pending.reviewed_by is not None
-            and pending.reviewed_by != pending.actor_id
-            and pending.evidence_verified
-            and pending.scope_verified
-            and pending.review_result is None
-        ):
+        existing_pending = service.state.corrections.get(pending.correction_id)
+        already_verified = (
+            existing_pending is not None
+            and existing_pending.review_status == ReviewStatus.APPROVED
+            and existing_pending.evidence_verified
+            and existing_pending.scope_verified
+            and existing_pending.reviewed_by is not None
+            and existing_pending.reviewed_by != existing_pending.actor_id
+            and existing_pending.review_result is not None
+            and existing_pending.review_result == pending.review_result
+        )
+        if pending.review_status == ReviewStatus.APPROVED and not already_verified:
             # Require explicit review() path rather than trusting un-audited raw status.
-            pending = pending.model_copy(update={"review_status": ReviewStatus.PENDING})
+            pending = pending.model_copy(
+                update={
+                    "review_status": ReviewStatus.PENDING,
+                    "reviewed_by": None,
+                    "review_audit_id": None,
+                    "review_result": None,
+                }
+            )
         service.register_pending_correction(pending)
 
     for rev_raw in raw.get("reviews", []):
@@ -148,8 +162,66 @@ def _ingest_export_input(service: LocalFeedbackService, input_path: Path) -> Non
             service.review(req)
         else:
             rev = FeedbackReviewResult.model_validate(rev_raw)
-            if rev.correction_id not in service.state.reviews:
-                service.state.reviews[rev.correction_id] = rev
+            verified_pending = service.state.corrections.get(rev.correction_id)
+            if verified_pending is None:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    f"Standalone review {rev.correction_id!r} without verified "
+                    "PendingCorrectionRecord is forbidden",
+                    errors=[
+                        ErrorItem(
+                            scope=ErrorScope.SAMPLE,
+                            ref_id=rev.correction_id,
+                            code=ErrorCode.TASK_STATE_CONFLICT,
+                            retryable=False,
+                        )
+                    ],
+                )
+            if (
+                verified_pending.actor_id == rev.reviewed_by
+                or verified_pending.reviewed_by != rev.reviewed_by
+            ):
+                raise ApdContractError(
+                    ErrorCode.AUTH_FORBIDDEN,
+                    f"Standalone review {rev.correction_id!r} failed independent reviewer check",
+                    errors=[
+                        ErrorItem(
+                            scope=ErrorScope.SAMPLE,
+                            ref_id=rev.correction_id,
+                            code=ErrorCode.AUTH_FORBIDDEN,
+                            retryable=False,
+                        )
+                    ],
+                )
+            if not verified_pending.evidence_verified or not verified_pending.scope_verified:
+                raise ApdContractError(
+                    ErrorCode.FIELD_EVIDENCE_INVALID,
+                    f"Review {rev.correction_id!r} lacks verified evidence or scope",
+                    errors=[
+                        ErrorItem(
+                            scope=ErrorScope.SAMPLE,
+                            ref_id=rev.correction_id,
+                            code=ErrorCode.FIELD_EVIDENCE_INVALID,
+                            retryable=False,
+                        )
+                    ],
+                )
+            if (
+                verified_pending.review_status != rev.review_status
+                or verified_pending.review_result != rev
+            ):
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    f"Standalone review {rev.correction_id!r} was not issued via review()",
+                    errors=[
+                        ErrorItem(
+                            scope=ErrorScope.SAMPLE,
+                            ref_id=rev.correction_id,
+                            code=ErrorCode.TASK_STATE_CONFLICT,
+                            retryable=False,
+                        )
+                    ],
+                )
 
     for cand_raw in raw.get("high_score_candidates", []):
         service.register_high_score_candidate(TrainHighScoreCandidate.model_validate(cand_raw))

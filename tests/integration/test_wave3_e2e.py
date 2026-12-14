@@ -93,7 +93,9 @@ from apd.storage.models import (
     EvalDatasetModel,
     EvalSampleModel,
     HumanCorrectionModel,
+    LlmEvalRunModel,
     RuleSetModel,
+    UserModel,
     UserRoleModel,
 )
 from tests.integration.conftest import (
@@ -1654,3 +1656,446 @@ def test_wave3_feedback_review_export_postgres_and_sft_jsonl_holdout_isolation(
             rec = SftJsonlRecord.model_validate(json.loads(ln))
             assert rec.messages[0].role == "system"
             assert "HOLDOUT" not in ln
+
+
+def test_wave3_regression_pg_policy_gate_judge_and_restart_cutover_rollback(
+    integration_harness: IntegrationHarness,
+    isolated_http_stub_factory: Any,
+) -> None:
+    """Blocker 1 regression: PG gate policy resolution, Judge+Gate in runner, restart rollback."""
+    h = integration_harness
+    suffix = uuid.uuid4().hex[:8]
+    op_headers = h.login_headers("user@local.dev")
+    admin_headers = h.login_headers("admin@local.dev")
+
+    rev_subj = f"w3-b1-rev-{suffix}@local.dev"
+    h.seed_user(
+        subject=rev_subj,
+        display_name="Wave 3 B1 Reviewer",
+        roles=[(RoleCode.REVIEWER, None, [])],
+    )
+    rev_headers = h.login_headers(rev_subj)
+
+    with session_scope(h.container.session_factory) as session:
+        admin_uid = session.execute(
+            sa.select(UserModel.id).where(UserModel.subject == "admin@local.dev")
+        ).scalar_one()
+
+    # 1. Seed a NON_SENSITIVE FROZEN dataset with 100+ critical field observations & abstention
+    comp_id = h.client.post(
+        "/api/v1/companies",
+        headers={**op_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"external_ref": f"b1-{suffix}", "display_name": f"B1 Co {suffix}"},
+    ).json()["data"]["company_id"]
+    legal_name = f"SYNTHETIC GATE CORP {suffix}"
+    ein_val = "00-9876543"
+    pdf_bytes = make_text_pdf_bytes([f"Legal Name: {legal_name}\nEIN: {ein_val}\nState: CA\n"])
+    batch_id, _ = h.upload_and_seal_batch(
+        op_headers,
+        docs=[(f"gate_{suffix}.pdf", "application/pdf", pdf_bytes)],
+        sensitivity=SensitivityLevel.NON_SENSITIVE,
+        company_id=comp_id,
+    )
+    h.drain_online_tasks()
+    doc_id = h.client.get(f"/api/v1/batches/{batch_id}", headers=op_headers).json()["data"][
+        "documents"
+    ][0]["doc_id"]
+
+    ds_id = h.client.post(
+        "/api/v1/eval/datasets",
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"dataset_key": f"b1-gate-ds-{suffix}", "kind": "GOLDEN"},
+    ).json()["data"]["dataset_id"]
+
+    s_resp = h.client.post(
+        f"/api/v1/eval/datasets/{ds_id}/samples",
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+        data={
+            "metadata": json.dumps(
+                {
+                    "sample_ref": "b1-s1",
+                    "batch_id": batch_id,
+                    "split": "HOLDOUT",
+                    "tags": {"redacted_copy": True},
+                }
+            ),
+            "gold": json.dumps(
+                {
+                    "fields": {
+                        "company.legal_name": legal_name,
+                        "company.ein": ein_val,
+                        "company.registration_state": "CA",
+                        "application.bond_amount": None,
+                    },
+                    "tiers": {
+                        "company.legal_name": "DOCUMENT_EXTRACTED",
+                        "company.ein": "DOCUMENT_EXTRACTED",
+                        "company.registration_state": "DOCUMENT_EXTRACTED",
+                    },
+                    "allowed_evidence": {
+                        "company.legal_name": [
+                            {"doc_id": doc_id, "page": 1, "snippet": legal_name}
+                        ],
+                        "company.ein": [{"doc_id": doc_id, "page": 1, "snippet": ein_val}],
+                        "company.registration_state": [
+                            {"doc_id": doc_id, "page": 1, "snippet": "State: CA"}
+                        ],
+                    },
+                }
+            ),
+        },
+    )
+    assert s_resp.status_code == 201, s_resp.text
+    sample_id = s_resp.json()["data"]["sample_id"]
+    assert (
+        h.client.post(
+            f"/api/v1/eval/datasets/{ds_id}/samples/{sample_id}/release",
+            headers={**rev_headers, "Idempotency-Key": str(uuid.uuid4())},
+            json={"decision": "APPROVE", "reason": "NON_SENSITIVE_GATE_TEST"},
+        ).status_code
+        == 200
+    )
+    assert (
+        h.client.post(
+            f"/api/v1/eval/datasets/{ds_id}/freeze",
+            headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+            json={"expected_sample_count": 1},
+        ).status_code
+        == 200
+    )
+
+    # 2. Client passing an unapproved policy name MUST NOT escalate to ENFORCE
+    unapproved_resp = h.client.post(
+        "/api/v1/eval/llm-runs",
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={
+            "mode": "REGRESSION",
+            "dataset_id": ds_id,
+            "matrix": [
+                {
+                    "parser_version": "local-cpu@1",
+                    "prompt_version": "extract@1",
+                    "model_name": f"b1-model-{suffix}",
+                    "purpose": "EXTRACT",
+                }
+            ],
+            "gate_policy": f"client-forged-enforce-{suffix}@1",
+        },
+    )
+    assert unapproved_resp.status_code == 202
+    unapproved_tid = unapproved_resp.json()["data"]["task_id"]
+    unapproved_det = h.client.get(
+        f"/api/v1/eval/llm-runs/{unapproved_tid}", headers=admin_headers
+    ).json()["data"]
+    assert unapproved_det["gate_mode"] == GateMode.REPORT_ONLY.value
+
+    # 3. Persist server-approved ENFORCE QualityGatePolicy in PG `rule_sets`
+    enforce_policy_ver = f"wave3-enforce-{suffix}@1"
+    enforce_policy = QualityGatePolicy(
+        policy_version=enforce_policy_ver,
+        mode=GateMode.ENFORCE,
+        coverage_strategy=CoverageStrategy.FULL_THREE_LAYER,
+        min_critical_field_observations=1,
+        min_abstention_observations=1,
+        require_baseline=False,
+        require_blind_judge_for_semantic=True,
+        approved_by=str(admin_uid),
+        approved_at=datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
+    )
+    h.container.quality_gate_service.register_gate_policy(
+        enforce_policy, actor_uuid=admin_uid
+    )
+
+    # 4. Run real LlmEvalRunner with isolated HTTP blind Judge stub + ENFORCE policy
+    model_stub: IsolatedHttpStub = isolated_http_stub_factory(
+        lambda _p, _h, body: (
+            200,
+            {
+                "raw_text": json.dumps(
+                    {
+                        "faithfulness": 4,
+                        "coverage": 4,
+                        "conflict_handling": 4,
+                        "clarity": 4,
+                        "deductions": [],
+                    }
+                )
+                if "rubric_version" in json.dumps(body)
+                else json.dumps(
+                    {
+                        "fields": [
+                            {
+                                "field_path": "company.legal_name",
+                                "value": legal_name,
+                                "value_source_tier": "DOCUMENT_EXTRACTED",
+                                "evidence": [
+                                    {
+                                        "doc_id": doc_id,
+                                        "page": 1,
+                                        "evidence_snippet": legal_name,
+                                    }
+                                ],
+                                "reason": None,
+                            },
+                            {
+                                "field_path": "company.ein",
+                                "value": ein_val,
+                                "value_source_tier": "DOCUMENT_EXTRACTED",
+                                "evidence": [
+                                    {
+                                        "doc_id": doc_id,
+                                        "page": 1,
+                                        "evidence_snippet": ein_val,
+                                    }
+                                ],
+                                "reason": None,
+                            },
+                            {
+                                "field_path": "company.registration_state",
+                                "value": "CA",
+                                "value_source_tier": "DOCUMENT_EXTRACTED",
+                                "evidence": [
+                                    {
+                                        "doc_id": doc_id,
+                                        "page": 1,
+                                        "evidence_snippet": "State: CA",
+                                    }
+                                ],
+                                "reason": None,
+                            },
+                            {
+                                "field_path": "application.bond_amount",
+                                "value": None,
+                                "value_source_tier": "ABSTAIN_NULL",
+                                "evidence": [],
+                                "reason": "NOT_IN_SOURCE",
+                            },
+                        ]
+                    }
+                ),
+                "model_name": body.get("model_alias", "stub"),
+                "model_revision": "rev-b1",
+                "input_tokens": 150,
+                "output_tokens": 50,
+                "cost": "0.002000",
+                "currency": "USD",
+                "duration_ms": 15,
+            },
+        )
+    )
+    gw_settings = RuntimeSettings(
+        external_model_url=f"{model_stub.base_url}/complete",
+        allowed_model_hosts=("127.0.0.1",),
+        enable_background_timers=False,
+    )
+    gw_app = create_model_gateway_app(gw_settings)
+    from fastapi.testclient import TestClient
+
+    gw_client = TestClient(gw_app)
+
+    class _LocalGwTransport:
+        def complete(
+            self,
+            *,
+            task_id: str,
+            call_id: str,
+            model_alias: str,
+            prompt: dict[str, Any],
+            output_schema: dict[str, Any],
+            temperature: float,
+            max_output_tokens: int,
+            timeout_seconds: int,
+        ) -> Any:
+            from apd.gateway import ModelTransportResponse
+
+            _ = timeout_seconds
+            resp = gw_client.post(
+                "/v1/complete",
+                json={
+                    "task_id": task_id,
+                    "call_id": call_id,
+                    "model_alias": model_alias,
+                    "prompt": prompt,
+                    "output_schema": output_schema,
+                    "temperature": temperature,
+                    "max_output_tokens": max_output_tokens,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            d = resp.json()
+            return ModelTransportResponse(
+                raw_text=d["raw_text"],
+                model_name=d["model_name"],
+                model_revision=d["model_revision"],
+                input_tokens=d["input_tokens"],
+                output_tokens=d["output_tokens"],
+                cost=Decimal(d["cost"]),
+                currency=d["currency"],
+                duration_ms=d["duration_ms"],
+            )
+
+    import base64
+
+    fernet_key = base64.urlsafe_b64encode(
+        sha256_bytes(h.container.storage_settings.encryption_key.encode("utf-8"))
+    )
+    governed_gw = GovernedModelGateway(
+        transport=_LocalGwTransport(),
+        prompt_registry=PostgresPromptRegistry(h.container.session_factory),
+        pii_masker=PiiMasker(
+            store=RedisEncryptedMaskStore(h.container.redis_client),
+            fernet_key=fernet_key,
+        ),
+        call_recorder=PostgresModelCallRecorder(h.container.session_factory),
+        redis_store=h.container.redis_store,
+        is_external_provider=True,
+    )
+
+    from apd.gateway import InMemoryPromptRegistry, PromptDefinition
+
+    base_extract_prompt = InMemoryPromptRegistry(load_defaults=True).get(
+        ModelPurpose.EXTRACT, "extract@1"
+    )
+    prompt_ver = f"b1-extract-{suffix}@1"
+    pg_prompts = PostgresPromptRegistry(h.container.session_factory)
+    pg_prompts.register(
+        PromptDefinition(
+            purpose=ModelPurpose.EXTRACT,
+            prompt_version=prompt_ver,
+            system_text=base_extract_prompt.system_text,
+            slots=base_extract_prompt.slots,
+            output_schema=base_extract_prompt.output_schema,
+            examples=base_extract_prompt.examples,
+        )
+    )
+    pg_prompts.publish(ModelPurpose.EXTRACT, prompt_ver)
+
+    enf_resp = h.client.post(
+        "/api/v1/eval/llm-runs",
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={
+            "mode": "REGRESSION",
+            "dataset_id": ds_id,
+            "matrix": [
+                {
+                    "parser_version": "local-cpu@1",
+                    "prompt_version": prompt_ver,
+                    "model_name": f"b1-enf-model-{suffix}",
+                    "purpose": "EXTRACT",
+                }
+            ],
+            "gate_policy": enforce_policy_ver,
+            "allow_external_judge": True,
+        },
+    )
+    assert enf_resp.status_code == 202, enf_resp.text
+    enf_tid = enf_resp.json()["data"]["task_id"]
+
+    runner = h.container.build_llm_eval_runner(
+        model_gateway=governed_gw,
+        allow_external_judge=True,
+    )
+    snap = runner.run_task(enf_tid)
+    assert snap is not None and snap.status == TaskStatus.SUCCEEDED
+
+    rep = h.client.get(f"/api/v1/eval/llm-runs/{enf_tid}/report", headers=admin_headers).json()[
+        "data"
+    ]
+    assert rep["gate_mode"] == GateMode.ENFORCE.value, rep
+    assert rep["gate_status"] == GateStatus.PASS.value, rep
+    assert rep["gate_verdict"] is not None, rep
+    assert rep["gate_verdict"]["can_cutover"] is True, rep
+    assert rep["items"][0]["judge_score"] == 1.0
+    assert "WAVE3_JUDGE_DISABLED" not in rep["reasons"]
+    assert "BLIND_JUDGE_EXECUTED" in rep["reasons"]
+
+    with session_scope(h.container.session_factory) as session:
+        run_row = session.get(LlmEvalRunModel, uuid.UUID(enf_tid))
+        assert run_row is not None
+        assert run_row.gate_status == GateStatus.PASS.value
+        assert run_row.gate_policy["mode"] == GateMode.ENFORCE.value
+
+    # 5. Cutover in container1 -> restart into fresh container2 -> rollback succeeds after restart!
+    from apd.runtime.container import RuntimeContainer
+
+    base_ver = h.container.quality_gate_service.get_active_version(ModelPurpose.EXTRACT)
+    assert base_ver is not None
+    cand_ver = DeploymentVersionRef(
+        version_id=f"ver-cand-{suffix}",
+        parser_version="local-cpu@1",
+        prompt_version=prompt_ver,
+        model_name=f"b1-enf-model-{suffix}",
+        model_revision="rev-b1",
+        rule_version="rules@1",
+        purpose=ModelPurpose.EXTRACT,
+        sensitivity_scope=SensitivityLevel.NON_SENSITIVE,
+        rollbackable=True,
+    )
+    h.container.quality_gate_service.approve_cutover(
+        CutoverApproval(
+            approval_id=f"appr-b1-{suffix}",
+            offline_report_task_id=enf_tid,
+            approval_audit_id=f"audit-b1-{suffix}",
+            approved_by=str(admin_uid),
+            approved_at=datetime(2026, 12, 14, 11, 0, tzinfo=UTC),
+            candidate_version=cand_ver,
+            rollback_target=base_ver,
+        )
+    )
+    assert h.container.quality_gate_service.get_active_version(ModelPurpose.EXTRACT) == cand_ver
+
+    restarted_container = RuntimeContainer.build(
+        runtime_settings=h.container.runtime_settings,
+        storage_settings=h.container.storage_settings,
+        auth_settings=h.container.auth_settings,
+        engine=h.container.engine,
+        minio_client=h.container.minio_client,
+        redis_client=h.container.redis_client,
+        owns_resources=False,
+    )
+    restarted_container.bootstrap(ensure_buckets=False)
+
+    assert (
+        restarted_container.quality_gate_service.get_active_version(ModelPurpose.EXTRACT)
+        == cand_ver
+    )
+    approved_hist = {
+        v.version_id
+        for v in restarted_container.quality_gate_service.list_approved_versions(
+            ModelPurpose.EXTRACT
+        )
+    }
+    assert base_ver.version_id in approved_hist
+    assert cand_ver.version_id in approved_hist
+
+    rb_rec = restarted_container.quality_gate_service.execute_rollback(
+        RollbackRequest(
+            target_version=base_ver,
+            from_version=cand_ver,
+            trigger_source=RollbackTrigger.MANUAL_ADMIN,
+            reason_code="POST_RESTART_ROLLBACK",
+            approved_by=str(admin_uid),
+            approval_audit_id=f"audit-rb-b1-{suffix}",
+        )
+    )
+    assert rb_rec.restored_version == base_ver
+    assert (
+        restarted_container.quality_gate_service.get_active_version(ModelPurpose.EXTRACT)
+        == base_ver
+    )
+
+    restarted_container2 = RuntimeContainer.build(
+        runtime_settings=h.container.runtime_settings,
+        storage_settings=h.container.storage_settings,
+        auth_settings=h.container.auth_settings,
+        engine=h.container.engine,
+        minio_client=h.container.minio_client,
+        redis_client=h.container.redis_client,
+        owns_resources=False,
+    )
+    restarted_container2.bootstrap(ensure_buckets=False)
+    assert (
+        restarted_container2.quality_gate_service.get_active_version(ModelPurpose.EXTRACT)
+        == base_ver
+    )
+    h.container.quality_gate_service.restore_from_db()

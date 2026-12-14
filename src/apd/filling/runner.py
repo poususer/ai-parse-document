@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import pymupdf
 import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -79,6 +81,7 @@ from apd.profiles import (
 )
 from apd.storage import (
     AuditLogRepository,
+    MinioObjectStore,
     PostgresAdvisoryLockManager,
     PostgresTaskStore,
     SeedRepository,
@@ -111,11 +114,33 @@ from apd.storage.models import (
     UploadBatchModel,
     UserRoleModel,
 )
+from apd.tasks import LeaseHeartbeat, TaskLeaseLostError, assert_task_lease_in_session
 from apd.templates import (
     LocalTemplateRegistry,
     ensure_field_definition,
     load_template_schema_from_db,
 )
+
+
+def _pdf_contains_credentials(pdf_bytes: bytes) -> bool:
+    """Inspect rendered PDF text and widget field values for residual credentials."""
+    try:
+        open_pdf: Any = pymupdf.open
+        doc: Any = open_pdf(stream=pdf_bytes, filetype="pdf")
+    except Exception:
+        return detect_credentials(pdf_bytes.decode("utf-8", errors="ignore")) > 0
+    try:
+        for page in doc:
+            page_text = page.get_text("text") or ""
+            if page_text and detect_credentials(page_text) > 0:
+                return True
+            for widget in page.widgets() or ():
+                val = getattr(widget, "field_value", None)
+                if val is not None and detect_credentials(str(val)) > 0:
+                    return True
+        return False
+    finally:
+        doc.close()
 
 
 class PostgresObjectIRLoader:
@@ -610,6 +635,7 @@ class FillTaskRunner:
         audit_repo: AuditLogRepository | None = None,
         lease_owner: str = "worker-fill",
         lease_seconds: int = 120,
+        renew_interval_seconds: float | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._task_store = task_store
@@ -622,10 +648,28 @@ class FillTaskRunner:
         self._audit_repo = audit_repo or AuditLogRepository()
         self._lease_owner = lease_owner
         self._lease_seconds = lease_seconds
+        self._renew_interval_seconds = renew_interval_seconds
         self._ir_loader = PostgresObjectIRLoader(
             session_factory=session_factory,
             object_store=object_store,
         )
+
+    def _renew_lease_or_abort(self, task_id: str, revision: int) -> None:
+        lease_until = datetime.now(UTC) + timedelta(seconds=self._lease_seconds)
+        if not self._task_store.renew(task_id, self._lease_owner, revision, lease_until):
+            raise TaskLeaseLostError(
+                task_id,
+                "FILL task lease expired or fenced before stage commit",
+            )
+
+    def _cleanup_unpublished_objects(self, refs: list[SourceRef]) -> None:
+        if not refs:
+            return
+        with contextlib.suppress(Exception):
+            if isinstance(self._object_store, MinioObjectStore):
+                self._object_store.delete_unreferenced(refs, min_age_hours=0)
+            else:
+                self._object_store.delete_unreferenced(refs)
 
     def run_task(self, task_id: str) -> TaskSnapshot | None:
         """Claim and execute a queued FILL task; return None if not claimable."""
@@ -720,6 +764,7 @@ class FillTaskRunner:
         checklist_cats: list[DocumentCategory] = []
         seen_cats: set[DocumentCategory] = set()
         for ref in ir_refs:
+            self._renew_lease_or_abort(task_id, rev)
             ir = self._ir_loader.load_ir(ref)
             ir_by_doc_id[ref.doc_id] = ir
             for cls_item in ir.classifications:
@@ -743,6 +788,8 @@ class FillTaskRunner:
                         )
                     resolution = CompanyResolution.model_validate(batch_now.resolution)
                     base_profile = base_profile.model_copy(update={"resolution": resolution})
+            except TaskLeaseLostError:
+                raise
             except ApdContractError as exc:
                 return self._fail_task(
                     snap,
@@ -755,6 +802,7 @@ class FillTaskRunner:
             # --------------------------------------------------------------
             # Case B: Initial batch fill -> EXTRACT -> FUSE -> persist BASE
             # --------------------------------------------------------------
+            self._renew_lease_or_abort(task_id, rev)
             snap, seq = self._commit_stage(
                 snap,
                 seq=seq,
@@ -764,6 +812,7 @@ class FillTaskRunner:
             )
             rev = snap.revision
 
+            self._renew_lease_or_abort(task_id, rev)
             snap, seq = self._commit_stage(
                 snap,
                 seq=seq,
@@ -784,7 +833,10 @@ class FillTaskRunner:
                     rules=rules,
                     as_of_date=as_of_date,
                     sensitivity=sensitivity,
+                    expected_revision=rev,
                 )
+            except TaskLeaseLostError:
+                raise
             except ApdContractError as exc:
                 return self._fail_task(
                     snap,
@@ -835,6 +887,7 @@ class FillTaskRunner:
         # --------------------------------------------------------------
         # MAP stage: Ad-hoc extraction (unless apply-defaults) + FillPlan
         # --------------------------------------------------------------
+        self._renew_lease_or_abort(task_id, rev)
         snap, seq = self._commit_stage(
             snap,
             seq=seq,
@@ -849,15 +902,30 @@ class FillTaskRunner:
                 ir_loader=self._ir_loader,
                 model_gateway=self._model_gateway,
             )
-            adhoc_entries = extractor.extract(
+            with LeaseHeartbeat(
+                task_store=self._task_store,
                 task_id=task_id,
-                schema=schema,
-                ir_refs=ir_refs,
-                as_of_date=as_of_date,
-                sensitivity_level=sensitivity,
-                allow_external_egress=(sensitivity == SensitivityLevel.NON_SENSITIVE),
-            )
+                lease_owner=self._lease_owner,
+                revision=rev,
+                lease_seconds=self._lease_seconds,
+                interval_seconds=self._renew_interval_seconds,
+            ) as hb:
+                adhoc_entries = extractor.extract(
+                    task_id=task_id,
+                    schema=schema,
+                    ir_refs=ir_refs,
+                    as_of_date=as_of_date,
+                    sensitivity_level=sensitivity,
+                    allow_external_egress=(sensitivity == SensitivityLevel.NON_SENSITIVE),
+                )
+            hb.assert_active()
             with session_scope(self._session_factory) as session:
+                assert_task_lease_in_session(
+                    session,
+                    task_uuid=task_uuid,
+                    lease_owner=self._lease_owner,
+                    expected_revision=rev,
+                )
                 f_row = session.get(FillTaskModel, task_uuid)
                 if f_row is not None:
                     updated_ctx = dict(f_row.task_context or {})
@@ -898,6 +966,7 @@ class FillTaskRunner:
 
         registry = LocalTemplateRegistry(self._object_store)
         try:
+            self._renew_lease_or_abort(task_id, rev)
             fill_plan = registry.resolve(
                 schema,
                 base_profile,
@@ -906,6 +975,8 @@ class FillTaskRunner:
                 as_of_date,
                 defaults_applied=defaults_applied,
             )
+        except TaskLeaseLostError:
+            raise
         except ApdContractError as exc:
             return self._fail_task(
                 snap,
@@ -918,6 +989,7 @@ class FillTaskRunner:
         # --------------------------------------------------------------
         # RENDER stage
         # --------------------------------------------------------------
+        self._renew_lease_or_abort(task_id, rev)
         snap, seq = self._commit_stage(
             snap,
             seq=seq,
@@ -939,9 +1011,20 @@ class FillTaskRunner:
             cjk_allowed_fields=cjk_allowed_fields,
         )
         try:
-            render_result = self._render_with_optional_permit(
-                pdf_engine, tpl_source, fill_plan
-            )
+            with LeaseHeartbeat(
+                task_store=self._task_store,
+                task_id=task_id,
+                lease_owner=self._lease_owner,
+                revision=rev,
+                lease_seconds=self._lease_seconds,
+                interval_seconds=self._renew_interval_seconds,
+            ) as hb:
+                render_result = self._render_with_optional_permit(
+                    pdf_engine, tpl_source, fill_plan
+                )
+            hb.assert_active()
+        except TaskLeaseLostError:
+            raise
         except ApdContractError as exc:
             return self._fail_task(
                 snap,
@@ -954,6 +1037,7 @@ class FillTaskRunner:
         # --------------------------------------------------------------
         # VERIFY stage (sync deterministic quality checks)
         # --------------------------------------------------------------
+        self._renew_lease_or_abort(task_id, rev)
         snap, seq = self._commit_stage(
             snap,
             seq=seq,
@@ -964,9 +1048,18 @@ class FillTaskRunner:
         rev = snap.revision
 
         eval_service = LocalEvaluationService(ir_by_doc_id=ir_by_doc_id)
-        task_quality = eval_service.verify(
-            fill_plan, render_result, task_context, ir_refs
-        )
+        with LeaseHeartbeat(
+            task_store=self._task_store,
+            task_id=task_id,
+            lease_owner=self._lease_owner,
+            revision=rev,
+            lease_seconds=self._lease_seconds,
+            interval_seconds=self._renew_interval_seconds,
+        ) as hb:
+            task_quality = eval_service.verify(
+                fill_plan, render_result, task_context, ir_refs
+            )
+        hb.assert_active()
 
         # --------------------------------------------------------------
         # STORE stage: persist results, PDF, Report, pdf_ready & stage_changed
@@ -1026,6 +1119,7 @@ class FillTaskRunner:
         rules: RuleSnapshot,
         as_of_date: date,
         sensitivity: SensitivityLevel,
+        expected_revision: int,
     ) -> tuple[BaseProfile, bool]:
         with session_scope(self._session_factory) as session:
             creator_actor = load_actor_principal(session, creator_uuid)
@@ -1045,6 +1139,12 @@ class FillTaskRunner:
                     ir_refs=ir_refs,
                 )
                 if reusable is not None:
+                    assert_task_lease_in_session(
+                        session,
+                        task_uuid=task_uuid,
+                        lease_owner=self._lease_owner,
+                        expected_revision=expected_revision,
+                    )
                     prev_ver, reusable_profile = reusable
                     batch = session.get(UploadBatchModel, batch_uuid)
                     task_row = session.get(TaskModel, task_uuid)
@@ -1079,21 +1179,36 @@ class FillTaskRunner:
             calibrator=self._calibrator,
         )
 
-        materialized = profile_svc.materialize(
-            ProfileRequest(
-                company_id=str(explicit_company_uuid) if explicit_company_uuid else None,
-                batch_id=str(batch_uuid),
-                ir_refs=ir_refs,
-                base_profile=existing_base,
-                rules=rules,
-                as_of_date=as_of_date,
+        with LeaseHeartbeat(
+            task_store=self._task_store,
+            task_id=task_id,
+            lease_owner=self._lease_owner,
+            revision=expected_revision,
+            lease_seconds=self._lease_seconds,
+            interval_seconds=self._renew_interval_seconds,
+        ) as hb:
+            materialized = profile_svc.materialize(
+                ProfileRequest(
+                    company_id=str(explicit_company_uuid) if explicit_company_uuid else None,
+                    batch_id=str(batch_uuid),
+                    ir_refs=ir_refs,
+                    base_profile=existing_base,
+                    rules=rules,
+                    as_of_date=as_of_date,
+                )
             )
-        )
+        hb.assert_active()
 
         resolved_company_uuid = uuid.UUID(materialized.company_id)
 
         with session_scope(self._session_factory) as session:
             self._lock_manager.xact_lock(session, f"company_profile:{resolved_company_uuid}")
+            task_row = assert_task_lease_in_session(
+                session,
+                task_uuid=task_uuid,
+                lease_owner=self._lease_owner,
+                expected_revision=expected_revision,
+            )
             batch = session.execute(
                 sa.select(UploadBatchModel)
                 .where(UploadBatchModel.id == batch_uuid)
@@ -1104,9 +1219,8 @@ class FillTaskRunner:
                 .where(CompanyModel.id == resolved_company_uuid)
                 .with_for_update()
             ).scalar_one()
-            task_row = session.get(TaskModel, task_uuid)
             fill_row = session.get(FillTaskModel, task_uuid)
-            assert task_row is not None and fill_row is not None
+            assert fill_row is not None
 
             if batch.company_id is None:
                 if materialized.resolution.method == ResolutionMethod.CREATED:
@@ -1313,45 +1427,16 @@ class FillTaskRunner:
         quality_by_fid = {fq.field_id: fq for fq in task_quality.field_qualities}
         plan_by_fid = {fp.field_id: fp for fp in fill_plan.fields}
         render_failed = (
-            render_result.render_check.failed_count > 0 or render_result.pdf_bytes is None
+            render_result.render_check.failed_count > 0
+            or render_result.pdf_bytes is None
+            or any(
+                chk.code == ErrorCode.PDF_VERIFY_FAILED and not chk.passed
+                for fq in task_quality.field_qualities
+                for chk in fq.checks
+            )
         )
 
-        pdf_obj_uuid: uuid.UUID | None = None
-        pdf_sha: str | None = None
-        if not render_failed and render_result.pdf_bytes is not None:
-            pdf_bytes = render_result.pdf_bytes
-            pdf_sha = sha256_hex(pdf_bytes)
-            pdf_obj_uuid = uuid.uuid4()
-            pdf_key = build_case_artifact_key(
-                company_id=base_profile.company_id,
-                batch_id=str(batch_id_uuid),
-                task_id=task_id,
-                kind="pdf",
-                sha256=pdf_sha,
-            )
-            pdf_ref = SourceRef(
-                object_id=str(pdf_obj_uuid),
-                version_id="pending",
-                sha256=pdf_sha,
-                media_type="application/pdf",
-                sensitivity_level=sensitivity,
-                batch_id=str(batch_id_uuid),
-                company_id=base_profile.company_id,
-                size_bytes=len(pdf_bytes),
-            )
-            put_kwargs: dict[str, Any] = {}
-            if hasattr(self._object_store, "ensure_buckets"):
-                put_kwargs = {
-                    "bucket": StorageBucket.CASE_ARTIFACTS,
-                    "object_key": pdf_key,
-                    "purpose": ObjectPurpose.PDF,
-                }
-            stored_pdf = self._object_store.put_verified(
-                pdf_ref, pdf_bytes, expected_sha256=pdf_sha, **put_kwargs
-            )
-            pdf_obj_uuid = uuid.UUID(stored_pdf.object_id)
-
-        # Build report JSON (contains all conflicts, summary, checks, items with evidence)
+        # Build report JSON and perform ALL credential & render checks BEFORE any ObjectStore write.
         merged_results: list[tuple[RenderFieldResult, AlertLevel, str | None]] = []
         all_conflicts: list[ConflictRecord] = list(base_profile.conflicts)
         seen_c = {(c.field_path, c.decision.value, c.selected_value) for c in all_conflicts}
@@ -1435,7 +1520,29 @@ class FillTaskRunner:
             "items": report_items,
         }
         report_json = json.dumps(report_payload, ensure_ascii=False, separators=(",", ":"))
-        if detect_credentials(report_json) > 0:
+
+        has_credential_leak = (
+            detect_credentials(report_json) > 0
+            or any(err.code == ErrorCode.POLICY_EGRESS_DENIED for err in task_quality.errors)
+            or any(
+                chk.code == ErrorCode.POLICY_EGRESS_DENIED and not chk.passed
+                for chk in task_quality.checks
+            )
+            or any(
+                chk.code == ErrorCode.POLICY_EGRESS_DENIED and not chk.passed
+                for fq in task_quality.field_qualities
+                for chk in fq.checks
+            )
+            or any(
+                rf.output_value is not None and detect_credentials(str(rf.output_value)) > 0
+                for rf in render_result.field_results
+            )
+            or (
+                render_result.pdf_bytes is not None
+                and _pdf_contains_credentials(render_result.pdf_bytes)
+            )
+        )
+        if has_credential_leak:
             return self._fail_task(
                 snap,
                 seq=seq,
@@ -1444,179 +1551,240 @@ class FillTaskRunner:
                 ref_id=task_id,
             )
 
-        report_bytes = report_json.encode("utf-8")
-        report_sha = sha256_hex(report_bytes)
-        report_obj_uuid = uuid.uuid4()
-        report_key = build_case_artifact_key(
-            company_id=base_profile.company_id,
-            batch_id=str(batch_id_uuid),
-            task_id=task_id,
-            kind="report",
-            sha256=report_sha,
-        )
-        report_ref = SourceRef(
-            object_id=str(report_obj_uuid),
-            version_id="pending",
-            sha256=report_sha,
-            media_type="application/json",
-            sensitivity_level=sensitivity,
-            batch_id=str(batch_id_uuid),
-            company_id=base_profile.company_id,
-            size_bytes=len(report_bytes),
-        )
-        rep_kwargs: dict[str, Any] = {}
-        if hasattr(self._object_store, "ensure_buckets"):
-            rep_kwargs = {
-                "bucket": StorageBucket.CASE_ARTIFACTS,
-                "object_key": report_key,
-                "purpose": ObjectPurpose.REPORT,
-            }
-        stored_report = self._object_store.put_verified(
-            report_ref, report_bytes, expected_sha256=report_sha, **rep_kwargs
-        )
-        report_obj_uuid = uuid.UUID(stored_report.object_id)
+        self._renew_lease_or_abort(task_id, snap.revision)
 
-        with session_scope(self._session_factory) as session:
-            fill_row = session.execute(
-                sa.select(FillTaskModel)
-                .where(FillTaskModel.task_id == task_uuid)
-                .with_for_update()
-            ).scalar_one()
-            fill_row.base_profile_version_id = uuid.UUID(base_profile.profile_version_id)
-            fill_row.task_trust_score = Decimal(str(round(task_quality.task_trust_score, 5)))
-            fill_row.has_red_alerts = task_quality.has_red_alerts
-            fill_row.pdf_object_id = pdf_obj_uuid
-            fill_row.report_object_id = report_obj_uuid
-            fill_row.render_check = render_result.render_check.model_dump(mode="json")
-
-            session.execute(
-                sa.delete(FillFieldResultModel).where(
-                    FillFieldResultModel.fill_task_id == task_uuid
+        uploaded_refs: list[SourceRef] = []
+        pdf_obj_uuid: uuid.UUID | None = None
+        try:
+            if not render_failed and render_result.pdf_bytes is not None:
+                pdf_bytes = render_result.pdf_bytes
+                pdf_sha = sha256_hex(pdf_bytes)
+                pdf_obj_uuid = uuid.uuid4()
+                pdf_key = build_case_artifact_key(
+                    company_id=base_profile.company_id,
+                    batch_id=str(batch_id_uuid),
+                    task_id=task_id,
+                    kind="pdf",
+                    sha256=pdf_sha,
                 )
-            )
-            for rf, eff_alert, eff_reason in merged_results:
-                if not rf.template_field_id:
-                    continue
-                fq = quality_by_fid.get(rf.field_id)
-                conf_val = fq.confidence_score if fq is not None else rf.confidence_score
-                prov_dict = rf.provenance.model_dump(mode="json")
-                if not prov_dict.get("inputs") and rf.inputs:
-                    prov_dict["inputs"] = [i.model_dump(mode="json") for i in rf.inputs]
-                # Keep evidence refs accessible in provenance for report & orphan checks
-                fp = plan_by_fid.get(rf.field_id)
-                if fp and fp.evidence:
-                    prov_dict["evidence"] = [e.model_dump(mode="json") for e in fp.evidence]
+                pdf_ref = SourceRef(
+                    object_id=str(pdf_obj_uuid),
+                    version_id="pending",
+                    sha256=pdf_sha,
+                    media_type="application/pdf",
+                    sensitivity_level=sensitivity,
+                    batch_id=str(batch_id_uuid),
+                    company_id=base_profile.company_id,
+                    size_bytes=len(pdf_bytes),
+                )
+                put_kwargs: dict[str, Any] = {}
+                if hasattr(self._object_store, "ensure_buckets"):
+                    put_kwargs = {
+                        "bucket": StorageBucket.CASE_ARTIFACTS,
+                        "object_key": pdf_key,
+                        "purpose": ObjectPurpose.PDF,
+                    }
+                stored_pdf = self._object_store.put_verified(
+                    pdf_ref, pdf_bytes, expected_sha256=pdf_sha, **put_kwargs
+                )
+                uploaded_refs.append(stored_pdf)
+                pdf_obj_uuid = uuid.UUID(stored_pdf.object_id)
 
-                session.add(
-                    FillFieldResultModel(
-                        fill_task_id=task_uuid,
-                        template_field_id=uuid.UUID(rf.template_field_id),
-                        value_source_tier=rf.value_source_tier.value,
-                        output_value=rf.output_value,
-                        confidence_score=Decimal(str(round(conf_val, 5))),
-                        alert_level=eff_alert.value,
-                        conflicts=[c.model_dump(mode="json") for c in rf.conflicts],
-                        provenance=prov_dict,
-                        reason=eff_reason,
-                        render_status=rf.render_status.value,
+            report_bytes = report_json.encode("utf-8")
+            report_sha = sha256_hex(report_bytes)
+            report_obj_uuid = uuid.uuid4()
+            report_key = build_case_artifact_key(
+                company_id=base_profile.company_id,
+                batch_id=str(batch_id_uuid),
+                task_id=task_id,
+                kind="report",
+                sha256=report_sha,
+            )
+            report_ref = SourceRef(
+                object_id=str(report_obj_uuid),
+                version_id="pending",
+                sha256=report_sha,
+                media_type="application/json",
+                sensitivity_level=sensitivity,
+                batch_id=str(batch_id_uuid),
+                company_id=base_profile.company_id,
+                size_bytes=len(report_bytes),
+            )
+            rep_kwargs: dict[str, Any] = {}
+            if hasattr(self._object_store, "ensure_buckets"):
+                rep_kwargs = {
+                    "bucket": StorageBucket.CASE_ARTIFACTS,
+                    "object_key": report_key,
+                    "purpose": ObjectPurpose.REPORT,
+                }
+            stored_report = self._object_store.put_verified(
+                report_ref, report_bytes, expected_sha256=report_sha, **rep_kwargs
+            )
+            uploaded_refs.append(stored_report)
+            report_obj_uuid = uuid.UUID(stored_report.object_id)
+
+            with session_scope(self._session_factory) as session:
+                assert_task_lease_in_session(
+                    session,
+                    task_uuid=task_uuid,
+                    lease_owner=self._lease_owner,
+                    expected_revision=snap.revision,
+                )
+                fill_row = session.execute(
+                    sa.select(FillTaskModel)
+                    .where(FillTaskModel.task_id == task_uuid)
+                    .with_for_update()
+                ).scalar_one()
+                fill_row.base_profile_version_id = uuid.UUID(base_profile.profile_version_id)
+                fill_row.task_trust_score = Decimal(str(round(task_quality.task_trust_score, 5)))
+                fill_row.has_red_alerts = task_quality.has_red_alerts
+                fill_row.pdf_object_id = pdf_obj_uuid
+                fill_row.report_object_id = report_obj_uuid
+                fill_row.render_check = render_result.render_check.model_dump(mode="json")
+
+                session.execute(
+                    sa.delete(FillFieldResultModel).where(
+                        FillFieldResultModel.fill_task_id == task_uuid
                     )
                 )
+                for rf, eff_alert, eff_reason in merged_results:
+                    if not rf.template_field_id:
+                        continue
+                    fq = quality_by_fid.get(rf.field_id)
+                    conf_val = fq.confidence_score if fq is not None else rf.confidence_score
+                    prov_dict = rf.provenance.model_dump(mode="json")
+                    if not prov_dict.get("inputs") and rf.inputs:
+                        prov_dict["inputs"] = [i.model_dump(mode="json") for i in rf.inputs]
+                    # Keep evidence refs accessible in provenance for report & orphan checks
+                    fp = plan_by_fid.get(rf.field_id)
+                    if fp and fp.evidence:
+                        prov_dict["evidence"] = [e.model_dump(mode="json") for e in fp.evidence]
 
-        # Combine errors without duplicating identical (scope, ref_id, code)
-        combined_errors: list[ErrorItem] = []
-        seen_err: set[tuple[str, str, str]] = set()
-        for err in [*render_result.errors, *task_quality.errors]:
-            ek = (err.scope.value, err.ref_id, err.code.value)
-            if ek not in seen_err:
-                seen_err.add(ek)
-                combined_errors.append(err)
+                    session.add(
+                        FillFieldResultModel(
+                            fill_task_id=task_uuid,
+                            template_field_id=uuid.UUID(rf.template_field_id),
+                            value_source_tier=rf.value_source_tier.value,
+                            output_value=rf.output_value,
+                            confidence_score=Decimal(str(round(conf_val, 5))),
+                            alert_level=eff_alert.value,
+                            conflicts=[c.model_dump(mode="json") for c in rf.conflicts],
+                            provenance=prov_dict,
+                            reason=eff_reason,
+                            render_status=rf.render_status.value,
+                        )
+                    )
 
-        if render_failed:
-            final_status = TaskStatus.FAILED
-            top_error_code: ErrorCode | None = ErrorCode.PDF_VERIFY_FAILED
-        elif (
-            task_quality.missing_required
-            or task_quality.uncovered_documents
-            or task_quality.has_red_alerts
-            or combined_errors
-        ):
-            final_status = TaskStatus.PARTIAL_SUCCESS
-            top_error_code = (
-                ErrorCode.FIELD_REQUIRED_MISSING if task_quality.missing_required else None
-            )
-        else:
-            final_status = TaskStatus.SUCCEEDED
-            top_error_code = None
+            # Combine errors without duplicating identical (scope, ref_id, code)
+            combined_errors: list[ErrorItem] = []
+            seen_err: set[tuple[str, str, str]] = set()
+            for err in [*render_result.errors, *task_quality.errors]:
+                ek = (err.scope.value, err.ref_id, err.code.value)
+                if ek not in seen_err:
+                    seen_err.add(ek)
+                    combined_errors.append(err)
 
-        next_rev = snap.revision + 1
-        events: list[TaskEvent] = []
-        if not render_failed and pdf_obj_uuid is not None:
+            if render_failed:
+                final_status = TaskStatus.FAILED
+                top_error_code: ErrorCode | None = ErrorCode.PDF_VERIFY_FAILED
+            elif (
+                task_quality.missing_required
+                or task_quality.uncovered_documents
+                or task_quality.has_red_alerts
+                or combined_errors
+            ):
+                final_status = TaskStatus.PARTIAL_SUCCESS
+                top_error_code = (
+                    ErrorCode.FIELD_REQUIRED_MISSING if task_quality.missing_required else None
+                )
+            else:
+                final_status = TaskStatus.SUCCEEDED
+                top_error_code = None
+
+            next_rev = snap.revision + 1
+            events: list[TaskEvent] = []
+            if not render_failed and pdf_obj_uuid is not None:
+                seq += 1
+                events.append(
+                    TaskEvent(
+                        task_id=task_id,
+                        id=seq,
+                        event=SseEventType.PDF_READY,
+                        data=PdfReadyEventData(
+                            task_id=task_id,
+                            revision=next_rev,
+                            base_profile_version_id=base_profile.profile_version_id,
+                            pdf_available=True,
+                            has_red_alerts=task_quality.has_red_alerts,
+                        ),
+                    )
+                )
+            for err in combined_errors:
+                seq += 1
+                events.append(
+                    TaskEvent(
+                        task_id=task_id,
+                        id=seq,
+                        event=SseEventType.ERROR,
+                        data=ErrorEventData(
+                            task_id=task_id,
+                            revision=next_rev,
+                            code=err.code,
+                            scope=err.scope,
+                            ref_id=err.ref_id,
+                            retryable=err.retryable,
+                        ),
+                    )
+                )
             seq += 1
             events.append(
                 TaskEvent(
                     task_id=task_id,
                     id=seq,
-                    event=SseEventType.PDF_READY,
-                    data=PdfReadyEventData(
+                    event=SseEventType.STAGE_CHANGED,
+                    data=StageChangedEventData(
                         task_id=task_id,
                         revision=next_rev,
-                        base_profile_version_id=base_profile.profile_version_id,
-                        pdf_available=True,
-                        has_red_alerts=task_quality.has_red_alerts,
+                        status=final_status,
+                        stage=TaskStage.STORE,
+                        completed_units=total_units,
+                        total_units=total_units,
                     ),
                 )
             )
-        for err in combined_errors:
-            seq += 1
-            events.append(
-                TaskEvent(
+
+            return self._task_store.commit(
+                TaskSnapshot(
                     task_id=task_id,
-                    id=seq,
-                    event=SseEventType.ERROR,
-                    data=ErrorEventData(
-                        task_id=task_id,
-                        revision=next_rev,
-                        code=err.code,
-                        scope=err.scope,
-                        ref_id=err.ref_id,
-                        retryable=err.retryable,
-                    ),
-                )
-            )
-        seq += 1
-        events.append(
-            TaskEvent(
-                task_id=task_id,
-                id=seq,
-                event=SseEventType.STAGE_CHANGED,
-                data=StageChangedEventData(
-                    task_id=task_id,
-                    revision=next_rev,
+                    kind=TaskKind.FILL,
                     status=final_status,
                     stage=TaskStage.STORE,
                     completed_units=total_units,
                     total_units=total_units,
+                    revision=snap.revision,
+                    last_event_id=str(seq),
+                    error_code=top_error_code,
+                    errors=combined_errors,
                 ),
+                events,
+                expected_revision=snap.revision,
+                lease_owner=self._lease_owner,
             )
-        )
-
-        return self._task_store.commit(
-            TaskSnapshot(
-                task_id=task_id,
-                kind=TaskKind.FILL,
-                status=final_status,
-                stage=TaskStage.STORE,
-                completed_units=total_units,
-                total_units=total_units,
-                revision=snap.revision,
-                last_event_id=str(seq),
-                error_code=top_error_code,
-                errors=combined_errors,
-            ),
-            events,
-            expected_revision=snap.revision,
-            lease_owner=self._lease_owner,
-        )
+        except Exception:
+            with contextlib.suppress(Exception), session_scope(self._session_factory) as session:
+                f_row = session.get(FillTaskModel, task_uuid)
+                if f_row is not None:
+                    if pdf_obj_uuid is not None and f_row.pdf_object_id == pdf_obj_uuid:
+                        f_row.pdf_object_id = None
+                    if f_row.report_object_id == report_obj_uuid:
+                        f_row.report_object_id = None
+                session.execute(
+                    sa.delete(FillFieldResultModel).where(
+                        FillFieldResultModel.fill_task_id == task_uuid
+                    )
+                )
+            self._cleanup_unpublished_objects(uploaded_refs)
+            raise
 
     def _render_with_optional_permit(
         self,

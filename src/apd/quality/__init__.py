@@ -14,9 +14,19 @@ from apd.quality.judge import (
     OnlineJudgeSamplingPolicy,
     apply_judge_results_to_llm_item,
 )
+from apd.quality.persistence import (
+    DEFAULT_REPORT_ONLY_POLICY_VERSIONS,
+    GATE_POLICY_PREFIX,
+    PostgresQualityRepository,
+    ensure_default_gate_policies_in_session,
+    register_gate_policy_in_session,
+    resolve_gate_policy_in_session,
+)
 from apd.quality.service import LocalQualityGateService
 
 __all__ = [
+    "DEFAULT_REPORT_ONLY_POLICY_VERSIONS",
+    "GATE_POLICY_PREFIX",
     "JUDGE_OUTPUT_SCHEMA",
     "BlindJudgeEvaluator",
     "CutoverAndRollbackManager",
@@ -26,7 +36,11 @@ __all__ = [
     "LocalQualityGateService",
     "OnlineJudgeSampleDecision",
     "OnlineJudgeSamplingPolicy",
+    "PostgresQualityRepository",
     "QualityAuditEntry",
     "QualityGateEvaluator",
     "apply_judge_results_to_llm_item",
+    "ensure_default_gate_policies_in_session",
+    "register_gate_policy_in_session",
+    "resolve_gate_policy_in_session",
 ]

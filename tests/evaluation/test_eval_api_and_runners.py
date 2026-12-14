@@ -1608,7 +1608,7 @@ def test_llm_eval_3d_regression_online_scoring_and_trace_rbac(
     r_det1 = client.get(f"/api/v1/eval/llm-runs/{run1_id}", headers=hdr(admin_id))
     assert r_det1.status_code == 200
     assert r_det1.json()["data"]["gate_mode"] == GateMode.REPORT_ONLY.value
-    assert r_det1.json()["data"]["gate_status"] == GateStatus.NOT_APPLICABLE.value
+    assert r_det1.json()["data"]["gate_status"] == GateStatus.INSUFFICIENT.value
 
     r_rep1 = client.get(
         f"/api/v1/eval/llm-runs/{run1_id}/report?sort=-total_score",
@@ -1617,7 +1617,7 @@ def test_llm_eval_3d_regression_online_scoring_and_trace_rbac(
     assert r_rep1.status_code == 200
     rep1 = r_rep1.json()["data"]
     assert rep1["gate_mode"] == GateMode.REPORT_ONLY.value
-    assert rep1["gate_status"] == GateStatus.NOT_APPLICABLE.value
+    assert rep1["gate_status"] == GateStatus.INSUFFICIENT.value
     by_combo = {it["combination_key"]: it for it in rep1["items"]}
     item_a = by_combo["local-cpu@1|extract@1|synth-model-a|EXTRACT"]
     item_b = by_combo["local-cpu@1|extract@2|synth-model-b|EXTRACT"]

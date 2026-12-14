@@ -2231,18 +2231,11 @@ class EvaluationApiService:
                     "Baseline LLM eval run not found",
                 )
 
-            # Backend-resolved gate policy (Wave 2 strictly forces REPORT_ONLY).
-            expanded_policy = {
-                "version": payload.gate_policy,
-                "mode": GateMode.REPORT_ONLY.value,
-                "thresholds": {
-                    "min_total_score": 90.0,
-                    "min_normalized_match": 0.95,
-                    "min_abstention_precision": 0.99,
-                    "max_hallucination_rate": 0.01,
-                    "min_grounding_accuracy": 0.98,
-                },
-            }
+            # Resolve server-approved gate policy from persistent layer (never trust client mode).
+            from apd.quality.persistence import resolve_gate_policy_in_session
+
+            resolved_policy = resolve_gate_policy_in_session(session, payload.gate_policy)
+            expanded_policy = resolved_policy.model_dump(mode="json")
 
             now_utc = datetime.now(UTC)
             total_units = len(payload.matrix) * len(samples)
@@ -2264,6 +2257,7 @@ class EvaluationApiService:
                     "dataset_id": payload.dataset_id,
                     "mode": payload.mode.value,
                     "budget": payload.budget.model_dump(mode="json"),
+                    "allow_external_judge": payload.allow_external_judge,
                 },
             )
             session.add(task_row)
@@ -2313,7 +2307,11 @@ class EvaluationApiService:
                 sensitivity_level=max_sens.value,
                 decision="ALLOW",
                 reason_code="ENQUEUED",
-                context={"dataset_id": payload.dataset_id, "gate_policy": payload.gate_policy},
+                context={
+                    "dataset_id": payload.dataset_id,
+                    "gate_policy": resolved_policy.policy_version,
+                    "gate_mode": resolved_policy.mode.value,
+                },
             )
             self._auth.idempotency_service.complete(
                 session,

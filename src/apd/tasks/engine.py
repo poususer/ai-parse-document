@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from apd.contracts import (
     ApdContractError,
     ErrorCode,
     ErrorItem,
+    ErrorScope,
     SseEventType,
     StageChangedEventData,
     TaskEvent,
@@ -233,6 +235,120 @@ class TaskLeaseSession:
             event_datas=pre_events,
             emit_stage_changed=True,
         )
+
+
+class TaskLeaseLostError(ApdContractError):
+    """Raised when a worker's lease expires or is fenced by a newer revision."""
+
+    def __init__(self, task_id: str, message: str = "Task lease expired or fenced") -> None:
+        super().__init__(
+            ErrorCode.TASK_STATE_CONFLICT,
+            message,
+            errors=[
+                ErrorItem(
+                    scope=ErrorScope.TASK,
+                    ref_id=task_id,
+                    code=ErrorCode.TASK_STATE_CONFLICT,
+                    retryable=False,
+                )
+            ],
+        )
+
+
+def assert_task_lease_in_session(
+    session: Session,
+    *,
+    task_uuid: uuid.UUID,
+    lease_owner: str,
+    expected_revision: int,
+) -> TaskModel:
+    """Lock the `tasks` row and verify active lease + fencing revision before domain writes."""
+    now_utc = datetime.now(UTC)
+    row = session.execute(
+        sa.select(TaskModel).where(TaskModel.id == task_uuid).with_for_update()
+    ).scalar_one_or_none()
+    if (
+        row is None
+        or row.status != TaskStatus.RUNNING.value
+        or row.lease_owner != lease_owner
+        or row.revision != expected_revision
+        or row.lease_until is None
+        or row.lease_until <= now_utc
+    ):
+        raise TaskLeaseLostError(
+            str(task_uuid),
+            "Task lease or fencing revision is stale; aborting domain write",
+        )
+    return row
+
+
+class LeaseHeartbeat:
+    """Periodic background lease renewer bound to a fixed fencing revision."""
+
+    def __init__(
+        self,
+        *,
+        task_store: PostgresTaskStore,
+        task_id: str,
+        lease_owner: str,
+        revision: int,
+        lease_seconds: int,
+        interval_seconds: float | None = None,
+    ) -> None:
+        self._task_store = task_store
+        self._task_id = task_id
+        self._lease_owner = lease_owner
+        self._revision = revision
+        self._lease_seconds = lease_seconds
+        self._interval_seconds = (
+            interval_seconds
+            if interval_seconds is not None
+            else max(0.05, min(float(lease_seconds) / 3.0, 30.0))
+        )
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lease_lost = False
+
+    @property
+    def lease_lost(self) -> bool:
+        """Return True if a periodic renewal detected lease expiry or fencing conflict."""
+        return self._lease_lost
+
+    def assert_active(self) -> None:
+        """Raise TaskLeaseLostError if background renewal lost the lease."""
+        if self._lease_lost:
+            raise TaskLeaseLostError(self._task_id)
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(timeout=self._interval_seconds):
+            try:
+                ok = self._task_store.renew(
+                    self._task_id,
+                    self._lease_owner,
+                    self._revision,
+                    datetime.now(UTC) + timedelta(seconds=self._lease_seconds),
+                )
+            except Exception:
+                self._lease_lost = True
+                break
+            if not ok:
+                self._lease_lost = True
+                break
+
+    def __enter__(self) -> LeaseHeartbeat:
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"apd-lease-{self._task_id[:8]}",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
 
 
 class TaskExecutionEngine:

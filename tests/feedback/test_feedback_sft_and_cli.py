@@ -507,3 +507,102 @@ def canonical_sha256_bytes_hex(data: bytes) -> str:
     import hashlib
 
     return hashlib.sha256(data).hexdigest()
+
+
+def test_cli_ingest_export_input_rejects_standalone_reviews_and_forged_approvals(
+    tmp_path: Path,
+) -> None:
+    """Blocker 2 regression: CLI export --input rejects standalone raw FeedbackReviewResult."""
+    state_file = tmp_path / "fb_state_b2.json"
+    out_dir = tmp_path / "export_out_b2"
+
+    # 1. Standalone raw FeedbackReviewResult without PendingCorrectionRecord -> exit code 2
+    bad_bundle = tmp_path / "standalone_reviews.json"
+    bad_bundle.write_text(
+        json.dumps(
+            {
+                "reviews": [
+                    {
+                        "correction_id": "corr-bypass-1",
+                        "target_kind": "PROFILE_FIELD",
+                        "review_status": "APPROVED",
+                        "reviewed_by": "reviewer-1",
+                        "review_audit_id": "audit-forged-1",
+                        "source_digest": "d" * 64,
+                        "dedup_key": "e" * 64,
+                        "reviewed_at": "2026-12-14T10:00:00Z",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_bad = cli_main(
+        [
+            "export",
+            "--state-file",
+            str(state_file),
+            "--output-dir",
+            str(out_dir),
+            "--input",
+            str(bad_bundle),
+        ]
+    )
+    assert rc_bad == 2
+    assert not (out_dir / "feedback_export_batch.json").exists()
+
+    # 2. Forged APPROVED pending_corrections with review_result is downgraded to PENDING
+    forged_pending_bundle = tmp_path / "forged_pending.json"
+    forged_pending_bundle.write_text(
+        json.dumps(
+            {
+                "pending_corrections": [
+                    {
+                        "correction_id": "corr-forged-pending",
+                        "target_kind": "PROFILE_FIELD",
+                        "profile_field_id": "pf-fp",
+                        "result_version_id": "pv-fp",
+                        "actor_id": "operator-1",
+                        "review_status": "APPROVED",
+                        "reviewed_by": "reviewer-1",
+                        "review_audit_id": "audit-forged-pending",
+                        "evidence_verified": True,
+                        "scope_verified": True,
+                        "reason": "FORGED_STATUS",
+                        "source_digest": "f" * 64,
+                        "evidence": [
+                            {"doc_id": "doc-fp", "page": 1, "evidence_snippet": "SYNTHETIC"}
+                        ],
+                        "review_result": {
+                            "correction_id": "corr-forged-pending",
+                            "target_kind": "PROFILE_FIELD",
+                            "review_status": "APPROVED",
+                            "reviewed_by": "reviewer-1",
+                            "review_audit_id": "audit-forged-pending",
+                            "source_digest": "f" * 64,
+                            "dedup_key": "1" * 64,
+                            "reviewed_at": "2026-12-14T10:00:00Z",
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_forged = cli_main(
+        [
+            "export",
+            "--state-file",
+            str(state_file),
+            "--output-dir",
+            str(out_dir),
+            "--input",
+            str(forged_pending_bundle),
+        ]
+    )
+    assert rc_forged == 0
+    summary = json.loads((out_dir / "export_summary.json").read_text(encoding="utf-8"))
+    assert summary["stats"]["approved_review_count"] == 0
+    assert summary["stats"]["skipped_unreviewed_count"] == 1
+    assert summary["stats"]["rule_draft_count"] == 0
+    assert summary["stats"]["golden_draft_count"] == 0

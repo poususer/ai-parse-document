@@ -25,6 +25,7 @@ from apd.contracts import (
     MoneyDecimal,
     OpaqueId,
     ParserEvalMode,
+    QualityGateVerdict,
     SensitivityLevel,
     Sha256Hex,
     TaskStage,
@@ -354,6 +355,7 @@ class LlmEvalReportData(ContractModel):
     currency: CurrencyCode = "USD"
     purpose_breakdown: dict[str, Any] = Field(default_factory=dict)
     items: list[LlmReportItemView] = Field(default_factory=list)
+    gate_verdict: QualityGateVerdict | None = None
     reasons: list[str] = Field(default_factory=list)
 
 

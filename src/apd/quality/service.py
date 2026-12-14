@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy.orm import Session, sessionmaker
+
 from apd.contracts import (
     AuditAction,
     CutoverApproval,
@@ -34,6 +36,7 @@ from apd.quality.judge import (
     OnlineJudgeSampleDecision,
     OnlineJudgeSamplingPolicy,
 )
+from apd.quality.persistence import PostgresQualityRepository
 
 
 class LocalQualityGateService:
@@ -48,8 +51,12 @@ class LocalQualityGateService:
         judge_budget: ModelBudget | None = None,
         initial_versions: list[DeploymentVersionRef] | None = None,
         require_verdict_for_cutover: bool = True,
+        session_factory: sessionmaker[Session] | None = None,
     ) -> None:
         self._audit_log: list[QualityAuditEntry] = []
+        self._repo: PostgresQualityRepository | None = (
+            PostgresQualityRepository(session_factory) if session_factory is not None else None
+        )
         self._judge = BlindJudgeEvaluator(
             model_gateway=model_gateway,
             model_alias=judge_model_alias,
@@ -61,7 +68,39 @@ class LocalQualityGateService:
         self._cutover = CutoverAndRollbackManager(
             initial_versions=initial_versions,
             require_verdict_for_cutover=require_verdict_for_cutover,
+            repository=self._repo,
         )
+
+    def restore_from_db(self) -> None:
+        """Reload persisted verdicts, cutovers, and historical approved versions from PG."""
+        self._cutover.restore_from_db()
+
+    def register_gate_policy(
+        self,
+        policy: QualityGatePolicy,
+        *,
+        actor_uuid: uuid.UUID | None = None,
+    ) -> None:
+        """Persist an approved QualityGatePolicy into PG (requires session_factory)."""
+        if self._repo is None:
+            raise RuntimeError(
+                "PostgresQualityRepository is not configured on LocalQualityGateService"
+            )
+        self._repo.register_gate_policy(policy, actor_uuid=actor_uuid)
+
+    def resolve_gate_policy(self, policy_version: str) -> QualityGatePolicy:
+        """Resolve an approved QualityGatePolicy from PG (or fallback to server REPORT_ONLY)."""
+        if self._repo is None:
+            from apd.contracts import CoverageStrategy, GateMode
+
+            return QualityGatePolicy(
+                policy_version=policy_version,
+                mode=GateMode.REPORT_ONLY,
+                coverage_strategy=CoverageStrategy.RULE_AND_GOLDEN,
+                require_blind_judge_for_semantic=False,
+                require_baseline=False,
+            )
+        return self._repo.resolve_gate_policy(policy_version)
 
     def _record_component_audit(
         self,

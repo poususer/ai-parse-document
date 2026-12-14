@@ -385,3 +385,91 @@ def test_auto_devalued_rule_strips_raw_pii_values_and_isolates_holdout_golden() 
     expected: dict[str, Any] = golden.expected_fields
     assert expected["company.ein"] == "[REDACTED_EIN]"
     assert expected["contact.email"] == "[REDACTED_EMAIL]"
+
+
+def test_standalone_reviews_and_unverified_records_rejected_everywhere() -> None:
+    """Blocker 2 regression: standalone reviews without verified PendingCorrectionRecord fail."""
+    service = LocalFeedbackService(now_fn=lambda: datetime(2026, 12, 14, 10, 0, tzinfo=UTC))
+    standalone = FeedbackReviewResult(
+        correction_id="corr-standalone-1",
+        target_kind=FeedbackTargetKind.PROFILE_FIELD,
+        review_status=ReviewStatus.APPROVED,
+        reviewed_by="reviewer-1",
+        review_audit_id="audit-standalone-1",
+        source_digest="a" * 64,
+        dedup_key=compute_feedback_dedup_key(
+            correction_id="corr-standalone-1",
+            target_kind=FeedbackTargetKind.PROFILE_FIELD,
+            source_digest="a" * 64,
+        ),
+        reviewed_at=datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
+    )
+    service.register_context(
+        CorrectionExportContext(
+            correction_id="corr-standalone-1",
+            target_kind=FeedbackTargetKind.PROFILE_FIELD,
+            actor_id="operator-1",
+            field_path="company.legal_name",
+            source_company_id="comp-train-1",
+            source_digest="a" * 64,
+            evidence=[EvidenceRef(doc_id="doc-s", page=1, evidence_snippet="SYNTHETIC")],
+            reason="STANDALONE_ATTEMPT",
+        )
+    )
+    service.state.reviews["corr-standalone-1"] = standalone
+
+    with pytest.raises(ApdContractError) as exc_state:
+        service.export_approved_from_state(
+            holdout_company_ids=[],
+            base_rule_version="rules@1",
+            dataset_key="golden-v2",
+        )
+    assert exc_state.value.code == ErrorCode.TASK_STATE_CONFLICT
+
+    with pytest.raises(ApdContractError) as exc_direct:
+        service.export_feedback(
+            [standalone],
+            holdout_company_ids=[],
+            base_rule_version="rules@1",
+            dataset_key="golden-v2",
+        )
+    assert exc_direct.value.code == ErrorCode.TASK_STATE_CONFLICT
+
+    # SFT export also excludes standalone reviews without verified PendingCorrectionRecord
+    sft_out = service.prepare_sft_export()
+    assert sft_out.approved_correction_count == 0
+    assert sft_out.excluded_unapproved_count == 1
+    assert len(sft_out.records) == 0
+
+    # Even with PendingCorrectionRecord, missing evidence_verified or scope_verified is blocked
+    service.state.corrections["corr-standalone-1"] = PendingCorrectionRecord(
+        correction_id="corr-standalone-1",
+        target_kind=FeedbackTargetKind.PROFILE_FIELD,
+        profile_field_id="pf-1",
+        result_version_id="pv-1",
+        actor_id="operator-1",
+        review_status=ReviewStatus.APPROVED,
+        reviewed_by="reviewer-1",
+        evidence_verified=False,
+        scope_verified=True,
+        reason="MISSING_EVIDENCE_VERIFY",
+        source_digest="a" * 64,
+        evidence=[EvidenceRef(doc_id="doc-s", page=1, evidence_snippet="SYNTHETIC")],
+        review_result=standalone,
+    )
+    batch, stats = service.export_approved_from_state(
+        holdout_company_ids=[],
+        base_rule_version="rules@1",
+        dataset_key="golden-v2",
+    )
+    assert len(batch.approved_reviews) == 0
+    assert stats.skipped_unreviewed_count == 1
+
+    with pytest.raises(ApdContractError) as exc_ev:
+        service.export_feedback(
+            [standalone],
+            holdout_company_ids=[],
+            base_rule_version="rules@1",
+            dataset_key="golden-v2",
+        )
+    assert exc_ev.value.code == ErrorCode.FIELD_EVIDENCE_INVALID

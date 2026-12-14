@@ -23,8 +23,10 @@ from apd.auth import (
 from apd.contracts import (
     DeploymentVersionRef,
     ModelGateway,
+    ModelPurpose,
     ParserAdapter,
     RoleCode,
+    SensitivityLevel,
     TaskEvent,
     TaskSnapshot,
 )
@@ -44,7 +46,7 @@ from apd.maintenance import BackpressureController, OrphanCleanupService
 from apd.parsing import LocalParserAdapter, ProxyExternalParserAdapter
 from apd.pdf import LocalPdfEngine
 from apd.policy import PiiMasker, RedisEncryptedMaskStore
-from apd.quality import LocalQualityGateService
+from apd.quality import LocalQualityGateService, ensure_default_gate_policies_in_session
 from apd.runtime.celery_app import (
     build_celery_app,
     normalize_broker_queue,
@@ -285,6 +287,7 @@ class RuntimeContainer:
         )
         container.quality_gate_service = container.build_quality_gate_service(
             model_gateway=container.build_model_gateway(is_external_provider=True),
+            persist_state=True,
         )
         return container
 
@@ -308,6 +311,10 @@ class RuntimeContainer:
                 rule_version="rules@1",
                 definitions={"cbp_importer_suffix": "00"},
                 published_at=datetime.now(UTC),
+            )
+            ensure_default_gate_policies_in_session(
+                session,
+                audit_repo=AuditLogRepository(self.lock_manager),
             )
 
             if (
@@ -357,6 +364,24 @@ class RuntimeContainer:
             ]
         for item in missing_items:
             prompt_registry.register(item, publish=True)
+
+        self.quality_gate_service.restore_from_db()
+        for purpose in (ModelPurpose.CLASSIFY, ModelPurpose.EXTRACT, ModelPurpose.MAP):
+            if self.quality_gate_service.get_active_version(purpose) is None:
+                self.quality_gate_service.register_initial_version(
+                    DeploymentVersionRef(
+                        version_id=f"baseline-{purpose.value.lower()}@1",
+                        parser_version="local-cpu@1",
+                        prompt_version=f"{purpose.value.lower()}@1",
+                        model_name="baseline-local",
+                        model_revision="rev-1",
+                        rule_version="rules@1",
+                        purpose=purpose,
+                        sensitivity_scope=SensitivityLevel.NON_SENSITIVE,
+                        rollbackable=True,
+                    ),
+                    set_active=True,
+                )
         self._bootstrapped = True
 
     @staticmethod
@@ -424,15 +449,18 @@ class RuntimeContainer:
         model_gateway: ModelGateway | None = None,
         initial_versions: list[DeploymentVersionRef] | None = None,
         require_verdict_for_cutover: bool = True,
+        persist_state: bool | None = None,
     ) -> LocalQualityGateService:
-        """Construct LocalQualityGateService wired to ModelGateway for blind Judge."""
+        """Construct LocalQualityGateService wired to ModelGateway and optional PG persistence."""
         gw = model_gateway or self.build_model_gateway(is_external_provider=True)
+        should_persist = (initial_versions is None) if persist_state is None else persist_state
         return LocalQualityGateService(
             model_gateway=gw,
             judge_model_alias=self.runtime_settings.judge_model_alias,
             judge_prompt_version=self.runtime_settings.judge_prompt_version,
             initial_versions=initial_versions,
             require_verdict_for_cutover=require_verdict_for_cutover,
+            session_factory=self.session_factory if should_persist else None,
         )
 
     def build_feedback_service(
@@ -562,6 +590,9 @@ class RuntimeContainer:
             external_parser_adapter=ext_adapter,
             external_parser_versions=self.runtime_settings.parsed_external_parser_versions(),
             allow_external_judge=effective_judge,
+            quality_gate_service=self.quality_gate_service,
+            judge_model_alias=self.runtime_settings.judge_model_alias,
+            judge_prompt_version=self.runtime_settings.judge_prompt_version,
             audit_repo=AuditLogRepository(self.lock_manager),
             lease_owner=lease_owner,
         )

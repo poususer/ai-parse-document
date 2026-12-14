@@ -457,6 +457,59 @@ class LocalFeedbackService:
         )
         return payload
 
+    def _validate_verified_correction_for_review(
+        self,
+        review: FeedbackReviewResult,
+        *,
+        context: CorrectionExportContext | None = None,
+    ) -> PendingCorrectionRecord:
+        if review.review_status != ReviewStatus.APPROVED:
+            raise _feedback_error(
+                ErrorCode.TASK_STATE_CONFLICT,
+                f"Cannot export non-approved review {review.correction_id!r} "
+                f"(status={review.review_status.value})",
+                ref_id=review.correction_id,
+            )
+        ctx = context or self._state.contexts.get(review.correction_id)
+        if ctx is not None and ctx.actor_id == review.reviewed_by:
+            raise _feedback_error(
+                ErrorCode.AUTH_FORBIDDEN,
+                f"Self-reviewed correction {review.correction_id!r} cannot be exported",
+                ref_id=review.correction_id,
+            )
+        pending = self._state.corrections.get(review.correction_id)
+        if pending is None:
+            raise _feedback_error(
+                ErrorCode.TASK_STATE_CONFLICT,
+                f"Standalone review {review.correction_id!r} without verified "
+                "PendingCorrectionRecord cannot be exported",
+                ref_id=review.correction_id,
+            )
+        if (
+            pending.actor_id == review.reviewed_by
+            or pending.reviewed_by is None
+            or pending.reviewed_by != review.reviewed_by
+            or pending.actor_id == pending.reviewed_by
+        ):
+            raise _feedback_error(
+                ErrorCode.AUTH_FORBIDDEN,
+                f"Self-reviewed correction {review.correction_id!r} cannot be exported",
+                ref_id=review.correction_id,
+            )
+        if not pending.evidence_verified or not pending.scope_verified:
+            raise _feedback_error(
+                ErrorCode.FIELD_EVIDENCE_INVALID,
+                f"Unverified correction {review.correction_id!r} cannot be exported",
+                ref_id=review.correction_id,
+            )
+        if pending.review_status != ReviewStatus.APPROVED:
+            raise _feedback_error(
+                ErrorCode.TASK_STATE_CONFLICT,
+                f"Pending correction {review.correction_id!r} is not APPROVED",
+                ref_id=review.correction_id,
+            )
+        return pending
+
     def export_feedback(
         self,
         approved_reviews: list[FeedbackReviewResult],
@@ -469,28 +522,12 @@ class LocalFeedbackService:
     ) -> FeedbackExportBatch:
         """Idempotently emit de-valued rule drafts & GOLDEN sample drafts without publishing."""
         for review in approved_reviews:
-            if review.review_status != ReviewStatus.APPROVED:
-                raise _feedback_error(
-                    ErrorCode.TASK_STATE_CONFLICT,
-                    f"Cannot export non-approved review {review.correction_id!r} "
-                    f"(status={review.review_status.value})",
-                    ref_id=review.correction_id,
-                )
-            pending = self._state.corrections.get(review.correction_id)
-            if pending is not None and pending.actor_id == review.reviewed_by:
-                raise _feedback_error(
-                    ErrorCode.AUTH_FORBIDDEN,
-                    f"Self-reviewed correction {review.correction_id!r} cannot be exported",
-                    ref_id=review.correction_id,
-                )
-            if pending is not None and (
-                not pending.evidence_verified or not pending.scope_verified
-            ):
-                raise _feedback_error(
-                    ErrorCode.FIELD_EVIDENCE_INVALID,
-                    f"Unverified correction {review.correction_id!r} cannot be exported",
-                    ref_id=review.correction_id,
-                )
+            ctx = (
+                contexts_by_correction.get(review.correction_id)
+                if contexts_by_correction is not None
+                else None
+            )
+            self._validate_verified_correction_for_review(review, context=ctx)
 
         if not approved_reviews:
             empty_digest = canonical_sha256(
@@ -718,7 +755,7 @@ class LocalFeedbackService:
 
         for corr_id in sorted(self._state.corrections):
             corr = self._state.corrections[corr_id]
-            if corr.actor_id == corr.reviewed_by:
+            if corr.reviewed_by is not None and corr.actor_id == corr.reviewed_by:
                 skipped_self_review += 1
                 continue
             if corr.review_status == ReviewStatus.PENDING:
@@ -727,26 +764,34 @@ class LocalFeedbackService:
             if corr.review_status == ReviewStatus.REJECTED:
                 skipped_rejected += 1
                 continue
-            if not corr.evidence_verified or not corr.scope_verified:
+            if not corr.evidence_verified or not corr.scope_verified or corr.reviewed_by is None:
                 skipped_unreviewed += 1
                 continue
             review_obj = corr.review_result or self._state.reviews.get(corr_id)
             if review_obj is None or review_obj.review_status != ReviewStatus.APPROVED:
                 skipped_unreviewed += 1
                 continue
+            if (
+                review_obj.reviewed_by == corr.actor_id
+                or review_obj.reviewed_by != corr.reviewed_by
+            ):
+                skipped_self_review += 1
+                continue
+            ctx = self._state.contexts.get(corr_id)
+            if ctx is not None and ctx.actor_id == review_obj.reviewed_by:
+                skipped_self_review += 1
+                continue
             eligible_reviews.append(review_obj)
 
-        # Also include standalone reviews registered via review() if not already in corrections.
-        seen_ids = {r.correction_id for r in eligible_reviews}
+        # Standalone reviews without a verified PendingCorrectionRecord are strictly forbidden.
         for corr_id in sorted(self._state.reviews):
-            if corr_id in self._state.corrections or corr_id in seen_ids:
-                continue
-            rev = self._state.reviews[corr_id]
-            if rev.review_status == ReviewStatus.REJECTED:
-                skipped_rejected += 1
-                continue
-            if rev.review_status == ReviewStatus.APPROVED:
-                eligible_reviews.append(rev)
+            if corr_id not in self._state.corrections:
+                raise _feedback_error(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    f"Standalone review {corr_id!r} without verified "
+                    "PendingCorrectionRecord is forbidden",
+                    ref_id=corr_id,
+                )
 
         batch = self.export_feedback(
             eligible_reviews,
@@ -926,8 +971,12 @@ class LocalFeedbackService:
             if rev.review_status != ReviewStatus.APPROVED:
                 excluded_unapproved_count += 1
                 continue
-            if pending is not None and (
-                pending.actor_id == rev.reviewed_by
+            if (
+                pending is None
+                or pending.review_status != ReviewStatus.APPROVED
+                or pending.actor_id == rev.reviewed_by
+                or pending.reviewed_by is None
+                or pending.reviewed_by != rev.reviewed_by
                 or not pending.evidence_verified
                 or not pending.scope_verified
             ):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -38,6 +39,7 @@ from apd.contracts import (
 from apd.parsing.redaction import detect_credentials
 from apd.storage import (
     AuditLogRepository,
+    MinioObjectStore,
     PostgresAdvisoryLockManager,
     PostgresTaskStore,
     build_case_artifact_key,
@@ -56,6 +58,7 @@ from apd.storage.models import (
     TaskModel,
     UploadBatchModel,
 )
+from apd.tasks import LeaseHeartbeat, TaskLeaseLostError, assert_task_lease_in_session
 
 
 def is_download_binding_valid(
@@ -107,6 +110,7 @@ class ParseTaskRunner:
         audit_repo: AuditLogRepository | None = None,
         lease_owner: str = "worker-online",
         lease_seconds: int = 120,
+        renew_interval_seconds: float | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._task_store = task_store
@@ -117,6 +121,24 @@ class ParseTaskRunner:
         self._audit_repo = audit_repo or AuditLogRepository()
         self._lease_owner = lease_owner
         self._lease_seconds = lease_seconds
+        self._renew_interval_seconds = renew_interval_seconds
+
+    def _renew_lease_or_abort(self, task_id: str, revision: int) -> None:
+        lease_until = datetime.now(UTC) + timedelta(seconds=self._lease_seconds)
+        if not self._task_store.renew(task_id, self._lease_owner, revision, lease_until):
+            raise TaskLeaseLostError(
+                task_id,
+                "PARSE task lease expired or fenced before stage commit",
+            )
+
+    def _cleanup_unpublished_object(self, ref: SourceRef | None) -> None:
+        if ref is None:
+            return
+        with contextlib.suppress(Exception):
+            if isinstance(self._object_store, MinioObjectStore):
+                self._object_store.delete_unreferenced([ref], min_age_hours=0)
+            else:
+                self._object_store.delete_unreferenced([ref])
 
     def run_task(self, task_id: str) -> TaskSnapshot | None:
         """Claim and execute a single queued PARSE task; return None if claim missed."""
@@ -208,6 +230,7 @@ class ParseTaskRunner:
             parser_version = job.parser_version
 
         # Transition VALIDATE -> PARSE
+        self._renew_lease_or_abort(task_id, rev)
         seq += 1
         snap = self._task_store.commit(
             TaskSnapshot(
@@ -248,7 +271,18 @@ class ParseTaskRunner:
             task_id=task_id,
         )
         try:
-            ir = self._parse_with_optional_permit(parse_req)
+            with LeaseHeartbeat(
+                task_store=self._task_store,
+                task_id=task_id,
+                lease_owner=self._lease_owner,
+                revision=rev,
+                lease_seconds=self._lease_seconds,
+                interval_seconds=self._renew_interval_seconds,
+            ) as hb:
+                ir = self._parse_with_optional_permit(parse_req)
+            hb.assert_active()
+        except TaskLeaseLostError:
+            raise
         except ApdContractError as exc:
             return self._fail_task(
                 snap,
@@ -318,36 +352,13 @@ class ParseTaskRunner:
                 "object_key": ir_key,
                 "purpose": ObjectPurpose.IR,
             }
+        self._renew_lease_or_abort(task_id, rev)
         stored_ir = self._object_store.put_verified(
             ir_ref,
             ir_bytes,
             expected_sha256=ir_sha,
             **put_kwargs,
         )
-
-        with session_scope(self._session_factory) as session:
-            session.add(
-                ParseArtifactModel(
-                    parse_task_id=uuid.UUID(task_id),
-                    ir_object_id=uuid.UUID(stored_ir.object_id),
-                    schema_version=ir.schema_version,
-                    parser_version=ir.parser_version,
-                    route=ir.route.value,
-                    page_count=ir.page_count,
-                    failed_pages=[fp.model_dump(mode="json") for fp in ir.failed_pages],
-                    classifications=[c.model_dump(mode="json") for c in ir.classifications],
-                    duration_ms=ir.duration_ms,
-                    peak_rss_bytes=ir.peak_rss_bytes,
-                    cost=ir.cost,
-                    currency=ir.currency,
-                    ir_hash=hex_to_bytes32(ir_sha),
-                )
-            )
-            session.execute(
-                sa.update(DocumentModel)
-                .where(DocumentModel.id == uuid.UUID(doc_id_str))
-                .values(page_count=ir.page_count)
-            )
 
         final_status = (
             TaskStatus.PARTIAL_SUCCESS if ir.failed_pages else TaskStatus.SUCCEEDED
@@ -414,23 +425,64 @@ class ParseTaskRunner:
             )
         )
 
-        return self._task_store.commit(
-            TaskSnapshot(
-                task_id=task_id,
-                kind=TaskKind.PARSE,
-                status=final_status,
-                stage=TaskStage.STORE,
-                completed_units=len(ir.pages),
-                total_units=ir.page_count,
-                revision=rev,
-                last_event_id=str(seq),
-                error_code=ErrorCode.PARSE_PAGE_FAILED if ir.failed_pages else None,
-                errors=errors,
-            ),
-            events,
-            expected_revision=rev,
-            lease_owner=self._lease_owner,
-        )
+        try:
+            with session_scope(self._session_factory) as session:
+                assert_task_lease_in_session(
+                    session,
+                    task_uuid=uuid.UUID(task_id),
+                    lease_owner=self._lease_owner,
+                    expected_revision=rev,
+                )
+                session.add(
+                    ParseArtifactModel(
+                        parse_task_id=uuid.UUID(task_id),
+                        ir_object_id=uuid.UUID(stored_ir.object_id),
+                        schema_version=ir.schema_version,
+                        parser_version=ir.parser_version,
+                        route=ir.route.value,
+                        page_count=ir.page_count,
+                        failed_pages=[fp.model_dump(mode="json") for fp in ir.failed_pages],
+                        classifications=[c.model_dump(mode="json") for c in ir.classifications],
+                        duration_ms=ir.duration_ms,
+                        peak_rss_bytes=ir.peak_rss_bytes,
+                        cost=ir.cost,
+                        currency=ir.currency,
+                        ir_hash=hex_to_bytes32(ir_sha),
+                    )
+                )
+                session.execute(
+                    sa.update(DocumentModel)
+                    .where(DocumentModel.id == uuid.UUID(doc_id_str))
+                    .values(page_count=ir.page_count)
+                )
+
+            return self._task_store.commit(
+                TaskSnapshot(
+                    task_id=task_id,
+                    kind=TaskKind.PARSE,
+                    status=final_status,
+                    stage=TaskStage.STORE,
+                    completed_units=len(ir.pages),
+                    total_units=ir.page_count,
+                    revision=rev,
+                    last_event_id=str(seq),
+                    error_code=ErrorCode.PARSE_PAGE_FAILED if ir.failed_pages else None,
+                    errors=errors,
+                ),
+                events,
+                expected_revision=rev,
+                lease_owner=self._lease_owner,
+            )
+        except Exception:
+            with contextlib.suppress(Exception), session_scope(self._session_factory) as session:
+                session.execute(
+                    sa.delete(ParseArtifactModel).where(
+                        ParseArtifactModel.parse_task_id == uuid.UUID(task_id),
+                        ParseArtifactModel.ir_object_id == uuid.UUID(stored_ir.object_id),
+                    )
+                )
+            self._cleanup_unpublished_object(stored_ir)
+            raise
 
     def _parse_with_optional_permit(self, parse_req: ParseRequest) -> ParseIR:
         if self._engine is not None:
