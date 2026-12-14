@@ -5,11 +5,38 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Protocol, runtime_checkable
 
+from apd.contracts.api import UserPrincipal
 from apd.contracts.evaluation import EvalReport, EvalRequest, TaskQuality
+from apd.contracts.feedback import (
+    FeedbackExportBatch,
+    FeedbackReviewRequest,
+    FeedbackReviewResult,
+    SftExportManifest,
+    SftJsonlRecord,
+    SftSampleProvenance,
+)
 from apd.contracts.model import ModelRequest, ModelResult
 from apd.contracts.parsing import ExpandLimits, ParseIR, ParseRequest
 from apd.contracts.pdf import RenderResult
 from apd.contracts.profile import BaseProfile, ProfileRequest, RuleSnapshot
+from apd.contracts.quality import (
+    CutoverApproval,
+    JudgeEvaluationRequest,
+    JudgeEvaluationResult,
+    LayoutMetricDetail,
+    LlmDashboardQuery,
+    LlmDashboardResponse,
+    PairedConfidenceInterval,
+    QualityGatePolicy,
+    QualityGatePriorCheck,
+    QualityGateVerdict,
+    RollbackRecord,
+    RollbackRequest,
+    ShadowParserSampleResult,
+    ShadowSampleDecision,
+    ShadowSamplingWindow,
+    TedsMetricDetail,
+)
 from apd.contracts.refs import ChildRef, IRRef, SourceRef, TemplateSource
 from apd.contracts.tasks import TaskEvent, TaskSnapshot
 from apd.contracts.templates import FillPlan, TaskContext, TemplateSchema
@@ -168,4 +195,111 @@ class ObjectStore(Protocol):
 
     def delete_unreferenced(self, candidates: list[SourceRef]) -> dict[str, Any]:
         """Safely delete unreferenced orphan object versions and report summary."""
+        ...
+
+
+@runtime_checkable
+class ShadowEvalService(Protocol):
+    """Wave 3 W31 port: NON_SENSITIVE shadow sampling, TEDS/IoU layout & paired CI."""
+
+    def sample(
+        self,
+        window: ShadowSamplingWindow,
+        batch_id: str,
+        source_refs: list[SourceRef],
+    ) -> list[ShadowSampleDecision]:
+        """Deterministically sample NON_SENSITIVE batches within window & budget limits."""
+        ...
+
+    def score_layout_and_tables(
+        self,
+        predicted: ParseIR,
+        reference: ParseIR | None = None,
+    ) -> tuple[TedsMetricDetail, LayoutMetricDetail]:
+        """Compute structure/content TEDS, cell accuracy, IoU>=0.5 F1, reading order & links."""
+        ...
+
+    def compute_paired_ci(
+        self,
+        baseline_results: list[ShadowParserSampleResult],
+        candidate_results: list[ShadowParserSampleResult],
+        *,
+        metric_name: str,
+        bootstrap_iterations: int = 1000,
+    ) -> PairedConfidenceInterval:
+        """Compute company-clustered paired bootstrap CI keeping failures in denominators."""
+        ...
+
+
+@runtime_checkable
+class QualityGateService(Protocol):
+    """Wave 3 W32 port: Blind NON_SENSITIVE Judge, Quality Gate, Cutover & Rollback."""
+
+    def evaluate_judge(self, request: JudgeEvaluationRequest) -> JudgeEvaluationResult:
+        """Execute blind, non-recursive external LLM-as-a-Judge on NON_SENSITIVE input."""
+        ...
+
+    def evaluate_gate(
+        self,
+        report: EvalReport,
+        policy: QualityGatePolicy,
+        prior_check: QualityGatePriorCheck,
+        *,
+        baseline: EvalReport | None = None,
+    ) -> QualityGateVerdict:
+        """Evaluate FAIL > INSUFFICIENT > PASS gate verdict under server policy."""
+        ...
+
+    def approve_cutover(self, approval: CutoverApproval) -> CutoverApproval:
+        """Bind an ENFORCE PASS offline regression report and rollback target for promotion."""
+        ...
+
+    def execute_rollback(self, request: RollbackRequest) -> RollbackRecord:
+        """Roll back to a previously approved rollbackable version bundle."""
+        ...
+
+
+@runtime_checkable
+class LlmDashboardService(Protocol):
+    """Wave 3 W33 port: Route #58 `/api/v1/eval/llm-dashboard` query and grouping."""
+
+    def query_dashboard(
+        self,
+        principal: UserPrincipal,
+        query: LlmDashboardQuery,
+    ) -> LlmDashboardResponse:
+        """Return trend points & comparable strategy groups for authorized callers."""
+        ...
+
+
+@runtime_checkable
+class FeedbackService(Protocol):
+    """Wave 3 W34 port: Independent offline correction approval & draft/SFT JSONL export."""
+
+    def review(self, request: FeedbackReviewRequest) -> FeedbackReviewResult:
+        """Record an independent REVIEWER decision (reviewer != actor) with audit linkage."""
+        ...
+
+    def export_feedback(
+        self,
+        approved_reviews: list[FeedbackReviewResult],
+        *,
+        holdout_company_ids: list[str],
+        base_rule_version: str,
+        dataset_key: str,
+    ) -> FeedbackExportBatch:
+        """Idempotently emit de-valued rule drafts & GOLDEN sample drafts without publishing."""
+        ...
+
+    def build_sft_manifest(
+        self,
+        records: list[SftJsonlRecord],
+        provenance: list[SftSampleProvenance],
+        *,
+        holdout_company_ids: list[str],
+        export_filter_policy: str,
+        jsonl_object_id: str,
+        jsonl_sha256: str,
+    ) -> SftExportManifest:
+        """Validate holdout isolation and emit controlled SFT/LoRA JSONL manifest metadata."""
         ...

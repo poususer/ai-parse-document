@@ -11,6 +11,7 @@ from pydantic import Field, model_validator
 from apd.contracts.base import (
     ContractModel,
     CurrencyCode,
+    MetricValue,
     MoneyDecimal,
     OpaqueId,
     Score01,
@@ -18,6 +19,7 @@ from apd.contracts.base import (
 )
 from apd.contracts.enums import (
     AlertLevel,
+    CoverageStrategy,
     ErrorScope,
     EvalDatasetKind,
     EvalDatasetStatus,
@@ -31,6 +33,14 @@ from apd.contracts.enums import (
     TaskStatus,
 )
 from apd.contracts.errors import ErrorCode, ErrorItem
+from apd.contracts.quality import (
+    JudgeEvaluationResult,
+    LayoutMetricDetail,
+    PairedConfidenceInterval,
+    QualityGateVerdict,
+    ShadowSamplingWindow,
+    TedsMetricDetail,
+)
 
 
 class QualityCheckItem(ContractModel):
@@ -135,6 +145,9 @@ class EvalRequest(ContractModel):
     baseline_run_id: OpaqueId | None = None
     gate_policy_version: str = Field(default="wave1-report-only@1", min_length=1)
     gate_mode: GateMode = GateMode.REPORT_ONLY
+    coverage_strategy: CoverageStrategy | None = None
+    shadow_window: ShadowSamplingWindow | None = None
+    allow_external_judge: bool = False
     budget: EvalBudget = Field(default_factory=EvalBudget)
 
     @model_validator(mode="after")
@@ -151,6 +164,13 @@ class EvalRequest(ContractModel):
                     raise ValueError("PARSER_EVAL BENCHMARK requires a FROZEN dataset")
                 if self.dataset.sensitivity_level != SensitivityLevel.NON_SENSITIVE:
                     raise ValueError("PARSER_EVAL BENCHMARK requires NON_SENSITIVE dataset")
+            elif self.shadow_window is not None:
+                if self.dataset is not None and (
+                    self.dataset.sensitivity_level != SensitivityLevel.NON_SENSITIVE
+                ):
+                    raise ValueError("PARSER_EVAL SHADOW requires NON_SENSITIVE dataset")
+                if not self.shadow_window.enabled or self.shadow_window.kill_switch_triggered:
+                    raise ValueError("SHADOW evaluation requires an active shadow_window")
         else:
             if self.llm_eval_mode is None:
                 raise ValueError("LLM_EVAL requires llm_eval_mode")
@@ -163,17 +183,13 @@ class EvalRequest(ContractModel):
                 self.dataset is None or self.dataset.status != EvalDatasetStatus.FROZEN
             ):
                 raise ValueError("LLM_EVAL REGRESSION requires a FROZEN dataset")
+            if (
+                self.allow_external_judge
+                and self.dataset is not None
+                and self.dataset.sensitivity_level != SensitivityLevel.NON_SENSITIVE
+            ):
+                raise ValueError("External LLM-as-a-Judge requires NON_SENSITIVE dataset")
         return self
-
-
-class MetricValue(ContractModel):
-    """Rational metric value with numerator/denominator and applicability reason."""
-
-    numerator: float | None = None
-    denominator: float | None = None
-    value: float | None = None
-    applicable: bool = True
-    reason: str | None = None
 
 
 class EvalCoverage(ContractModel):
@@ -205,6 +221,9 @@ class ParserEvalItem(ContractModel):
     cost_per_page: MoneyDecimal | None = None
     total_cost: MoneyDecimal = Decimal("0.000000")
     currency: CurrencyCode = "USD"
+    teds_detail: TedsMetricDetail | None = None
+    layout_detail: LayoutMetricDetail | None = None
+    paired_ci: list[PairedConfidenceInterval] = Field(default_factory=list)
 
 
 class LlmEvalItem(ContractModel):
@@ -230,6 +249,8 @@ class LlmEvalItem(ContractModel):
     cost: MoneyDecimal = Decimal("0.000000")
     currency: CurrencyCode = "USD"
     gate_status: GateStatus = GateStatus.NOT_APPLICABLE
+    coverage_strategy: CoverageStrategy | None = None
+    judge_details: list[JudgeEvaluationResult] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
 
 
@@ -241,11 +262,14 @@ class EvalReport(ContractModel):
     status: TaskStatus
     gate_mode: GateMode = GateMode.REPORT_ONLY
     gate_status: GateStatus = GateStatus.NOT_APPLICABLE
+    coverage_strategy: CoverageStrategy | None = None
     total_score: float | None = Field(default=None, ge=0.0, le=100.0)
     coverage: EvalCoverage
     parser_items: list[ParserEvalItem] = Field(default_factory=list)
     llm_items: list[LlmEvalItem] = Field(default_factory=list)
     paired_delta: dict[str, float | None] = Field(default_factory=dict)
+    paired_ci: list[PairedConfidenceInterval] = Field(default_factory=list)
+    gate_verdict: QualityGateVerdict | None = None
     total_cost: MoneyDecimal = Decimal("0.000000")
     currency: CurrencyCode = "USD"
     reasons: list[str] = Field(default_factory=list)

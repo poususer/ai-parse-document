@@ -429,3 +429,54 @@ class AuditAction(StrEnum):
     DOWNLOAD_ACCESSED = "DOWNLOAD_ACCESSED"
     FEEDBACK_REVIEWED = "FEEDBACK_REVIEWED"
     FEEDBACK_EXPORTED = "FEEDBACK_EXPORTED"
+    SHADOW_SAMPLED = "SHADOW_SAMPLED"
+    JUDGE_EVALUATED = "JUDGE_EVALUATED"
+    CUTOVER_APPROVED = "CUTOVER_APPROVED"
+    VERSION_ROLLED_BACK = "VERSION_ROLLED_BACK"
+
+
+class JudgeDeductionDimension(StrEnum):
+    """4 rubric scoring dimensions for Wave 3 LLM-as-a-Judge (AI design §7.1)."""
+
+    FAITHFULNESS = "faithfulness"
+    COVERAGE = "coverage"
+    CONFLICT_HANDLING = "conflict_handling"
+    CLARITY = "clarity"
+
+
+class CoverageStrategy(StrEnum):
+    """Comparable evaluation layer coverage strategies (AI design §7.1)."""
+
+    RULE_ONLY = "RULE_ONLY"
+    RULE_AND_GOLDEN = "RULE_AND_GOLDEN"
+    FULL_THREE_LAYER = "FULL_THREE_LAYER"
+
+
+class FeedbackTargetKind(StrEnum):
+    """Human correction target kind matching `human_corrections` XOR constraint."""
+
+    PROFILE_FIELD = "PROFILE_FIELD"
+    TEMPLATE_FIELD = "TEMPLATE_FIELD"
+
+
+class FeedbackArtifactKind(StrEnum):
+    """Offline feedback export artifact kinds (never auto-published)."""
+
+    RULE_DRAFT = "RULE_DRAFT"
+    GOLDEN_SAMPLE_DRAFT = "GOLDEN_SAMPLE_DRAFT"
+    SFT_LORA_JSONL = "SFT_LORA_JSONL"
+
+
+class CutoverAction(StrEnum):
+    """Quality-gated deployment cutover/rollback actions."""
+
+    PROMOTE = "PROMOTE"
+    ROLLBACK = "ROLLBACK"
+
+
+class RollbackTrigger(StrEnum):
+    """Reason source triggering a rollback to a previously approved version."""
+
+    DRIFT = "DRIFT"
+    GATE_FAIL = "GATE_FAIL"
+    MANUAL_ADMIN = "MANUAL_ADMIN"

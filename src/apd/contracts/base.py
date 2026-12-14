@@ -138,3 +138,13 @@ class ImmutableRef(ContractModel):
     """Immutable reference base model; forbids mutation and arbitrary URLs/paths."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class MetricValue(ContractModel):
+    """Rational metric value with numerator/denominator and applicability reason."""
+
+    numerator: float | None = None
+    denominator: float | None = None
+    value: float | None = None
+    applicable: bool = True
+    reason: str | None = None

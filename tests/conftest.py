@@ -6,6 +6,8 @@ import hashlib
 import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,9 +21,21 @@ from redis import Redis
 from sqlalchemy.engine import make_url
 
 from apd.contracts import (
+    CoverageStrategy,
+    EvidenceRef,
+    FeedbackReviewRequest,
+    FeedbackTargetKind,
+    GateMode,
+    JudgeEvaluationRequest,
+    ModelPurpose,
     ParseRoute,
+    QualityGatePolicy,
+    ReviewStatus,
     RuleSnapshot,
     SensitivityLevel,
+    SftJsonlMessage,
+    SftJsonlRecord,
+    ShadowSamplingWindow,
     SourceRef,
 )
 
@@ -222,6 +236,144 @@ def synthetic_rule_snapshot() -> RuleSnapshot:
 def default_parse_route() -> ParseRoute:
     """Default safe local parse route."""
     return ParseRoute.LOCAL
+
+
+@pytest.fixture
+def synthetic_shadow_window() -> ShadowSamplingWindow:
+    """Bounded NON_SENSITIVE shadow sampling window fixture for Wave 3 W31/W35."""
+    start = datetime(2026, 12, 12, 0, 0, tzinfo=UTC)
+    return ShadowSamplingWindow(
+        window_id="shadow-win-1",
+        dataset_id="ds-shadow-1",
+        enabled=True,
+        kill_switch_triggered=False,
+        sensitivity_level=SensitivityLevel.NON_SENSITIVE,
+        sample_rate_pct=25.0,
+        batch_hash_salt="synthetic-salt-wave3",
+        daily_sample_limit=50,
+        daily_page_limit=500,
+        daily_cost_limit=Decimal("25.000000"),
+        currency="USD",
+        window_start=start,
+        window_end=start + timedelta(days=7),
+        sampled_count_today=0,
+        spent_today=Decimal("0.000000"),
+    )
+
+
+@pytest.fixture
+def synthetic_judge_request_factory(
+    synthetic_source_ref_factory: Callable[..., SourceRef],
+) -> Callable[..., JudgeEvaluationRequest]:
+    """Build blind, non-recursive, NON_SENSITIVE JudgeEvaluationRequest fixtures for W32."""
+
+    def _make(
+        *,
+        judge_request_id: str = "judge-req-1",
+        run_id: str = "eval-run-1",
+        target_call_id: str = "model-call-1",
+        target_purpose: ModelPurpose = ModelPurpose.EXTRACT,
+        candidate_alias: str = "cand-slot-a",
+    ) -> JudgeEvaluationRequest:
+        if target_purpose == ModelPurpose.JUDGE:
+            raise ValueError("Recursive JUDGE target_purpose is forbidden")
+        source_ref = synthetic_source_ref_factory(
+            object_id="obj-nonsens-judge-1",
+            doc_id="doc-nonsens-1",
+            sensitivity_level=SensitivityLevel.NON_SENSITIVE,
+        )
+        return JudgeEvaluationRequest(
+            judge_request_id=judge_request_id,
+            run_id=run_id,
+            target_call_id=target_call_id,
+            target_purpose=target_purpose,  # type: ignore[arg-type]
+            sensitivity_level=SensitivityLevel.NON_SENSITIVE,
+            source_refs=[source_ref],
+            candidate_alias=candidate_alias,
+            prompt_text="Judge synthetic extraction completeness and faithfulness.",
+            approved_evidence=[
+                EvidenceRef(
+                    doc_id="doc-nonsens-1",
+                    page=1,
+                    element_id="e1",
+                    evidence_snippet="SYNTHETIC EXAMPLE LOGISTICS LLC",
+                )
+            ],
+            candidate_output={"company.legal_name": "SYNTHETIC EXAMPLE LOGISTICS LLC"},
+        )
+
+    return _make
+
+
+@pytest.fixture
+def synthetic_quality_gate_policy() -> QualityGatePolicy:
+    """Approved server-side ENFORCE quality gate policy fixture for Wave 3 W32/W35."""
+    return QualityGatePolicy(
+        policy_version="wave3-enforce@1",
+        mode=GateMode.ENFORCE,
+        coverage_strategy=CoverageStrategy.FULL_THREE_LAYER,
+        approved_by="admin-user-1",
+        approved_at=datetime(2026, 12, 12, 12, 0, tzinfo=UTC),
+    )
+
+
+@pytest.fixture
+def synthetic_feedback_review_request() -> FeedbackReviewRequest:
+    """Independent REVIEWER correction approval request fixture for Wave 3 W34/W35."""
+    return FeedbackReviewRequest(
+        correction_id="corr-synthetic-1",
+        target_kind=FeedbackTargetKind.PROFILE_FIELD,
+        profile_field_id="pf-synthetic-1",
+        result_version_id="pv-synthetic-2",
+        actor_id="operator-1",
+        reviewer_id="reviewer-1",
+        decision=ReviewStatus.APPROVED,
+        reason="VERIFIED_AGAINST_SOURCE_DOCUMENT",
+        evidence_verified=True,
+        scope_verified=True,
+        source_digest="b" * 64,
+        evidence=[
+            EvidenceRef(
+                doc_id="doc-synthetic-1",
+                page=1,
+                element_id="e1",
+                evidence_snippet="SYNTHETIC EXAMPLE LOGISTICS LLC",
+            )
+        ],
+    )
+
+
+@pytest.fixture
+def synthetic_sft_jsonl_record() -> SftJsonlRecord:
+    """Desensitized SFT/LoRA JSONL training record fixture using strictly placeholder text."""
+    import json
+
+    ir_payload = {
+        "schema_version": "ir.v1",
+        "doc_id": "doc-train-1",
+        "pages": [{"page": 1, "markdown": "Legal Name: SYNTHETIC EXAMPLE LOGISTICS LLC"}],
+    }
+    truth_payload = {
+        "fields": [
+            {
+                "field_path": "company.legal_name",
+                "value": "SYNTHETIC EXAMPLE LOGISTICS LLC",
+                "value_source_tier": "DOCUMENT_EXTRACTED",
+            }
+        ]
+    }
+    return SftJsonlRecord(
+        messages=(
+            SftJsonlMessage(
+                role="system",
+                content="Extract canonical company fields grounded strictly in ir.v1 evidence.",
+            ),
+            SftJsonlMessage(role="user", content=json.dumps(ir_payload, separators=(",", ":"))),
+            SftJsonlMessage(
+                role="assistant", content=json.dumps(truth_payload, separators=(",", ":"))
+            ),
+        )
+    )
 
 
 def _ensure_test_database_exists(test_db_url: str) -> None:
