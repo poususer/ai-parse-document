@@ -17,6 +17,7 @@ from apd.auth.envelope import decode_signed_cursor, encode_signed_cursor, parse_
 from apd.contracts import (
     ApdContractError,
     AuditAction,
+    CoverageStrategy,
     ErrorCode,
     ErrorItem,
     ErrorScope,
@@ -116,6 +117,15 @@ class EvaluationContainer:
     redis_store: RedisCoordinationStore | None = None
     outbox_dispatcher: OutboxDispatcher | None = None
     external_parser_versions: set[str] = field(default_factory=set)
+    allow_external_judge: bool | None = None
+
+    def is_external_judge_allowed(self) -> bool:
+        """Return effective global APD_ALLOW_EXTERNAL_JUDGE setting."""
+        if self.allow_external_judge is not None:
+            return bool(self.allow_external_judge)
+        from apd.runtime.config import RuntimeSettings
+
+        return bool(RuntimeSettings().allow_external_judge)
 
     @classmethod
     def build(
@@ -128,6 +138,7 @@ class EvaluationContainer:
         task_store: PostgresTaskStore | None = None,
         outbox_dispatcher: OutboxDispatcher | None = None,
         external_parser_versions: set[str] | None = None,
+        allow_external_judge: bool | None = None,
     ) -> EvaluationContainer:
         return cls(
             session_factory=session_factory,
@@ -138,6 +149,7 @@ class EvaluationContainer:
             redis_store=redis_store,
             outbox_dispatcher=outbox_dispatcher,
             external_parser_versions=external_parser_versions or set(),
+            allow_external_judge=allow_external_judge,
         )
 
 
@@ -2236,6 +2248,11 @@ class EvaluationApiService:
 
             resolved_policy = resolve_gate_policy_in_session(session, payload.gate_policy)
             expanded_policy = resolved_policy.model_dump(mode="json")
+            effective_allow_judge = (
+                self._container.is_external_judge_allowed()
+                and bool(payload.allow_external_judge)
+                and resolved_policy.coverage_strategy == CoverageStrategy.FULL_THREE_LAYER
+            )
 
             now_utc = datetime.now(UTC)
             total_units = len(payload.matrix) * len(samples)
@@ -2257,7 +2274,7 @@ class EvaluationApiService:
                     "dataset_id": payload.dataset_id,
                     "mode": payload.mode.value,
                     "budget": payload.budget.model_dump(mode="json"),
-                    "allow_external_judge": payload.allow_external_judge,
+                    "allow_external_judge": effective_allow_judge,
                 },
             )
             session.add(task_row)

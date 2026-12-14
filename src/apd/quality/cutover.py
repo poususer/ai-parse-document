@@ -128,18 +128,18 @@ class CutoverAndRollbackManager:
         set_active: bool = True,
     ) -> None:
         """Seed a pre-existing approved version bundle into historical rollback registry."""
+        if self._repo is not None:
+            self._repo.record_seeded_version(version, set_active=set_active)
         purpose_map = self._approved_versions.setdefault(version.purpose, {})
         purpose_map[version.version_id] = version
         if set_active:
             self._active_versions[version.purpose] = version
-        if self._repo is not None:
-            self._repo.record_seeded_version(version, set_active=set_active)
 
     def record_verdict(self, verdict: QualityGateVerdict) -> None:
         """Store an evaluated QualityGateVerdict keyed by run_id."""
-        self._verdicts_by_run[verdict.run_id] = verdict
         if self._repo is not None:
             self._repo.record_verdict(verdict)
+        self._verdicts_by_run[verdict.run_id] = verdict
 
     def get_verdict(self, run_id: str) -> QualityGateVerdict | None:
         """Return the last recorded QualityGateVerdict for run_id, if any."""
@@ -244,6 +244,14 @@ class CutoverAndRollbackManager:
         if verdict is None:
             if self._require_verdict_for_cutover:
                 deny_ctx = {"offline_report_task_id": approval.offline_report_task_id}
+                if self._repo is not None:
+                    self._repo.record_cutover_audit(
+                        approval_id=approval.approval_id,
+                        actor_id=approval.approved_by,
+                        decision="DENY",
+                        reason_code="MISSING_GATE_VERDICT",
+                        context=deny_ctx,
+                    )
                 self._record_audit(
                     action=AuditAction.CUTOVER_APPROVED,
                     resource_type="DEPLOYMENT_CUTOVER",
@@ -254,14 +262,6 @@ class CutoverAndRollbackManager:
                     context=deny_ctx,
                     audit_id=approval.approval_audit_id,
                 )
-                if self._repo is not None:
-                    self._repo.record_cutover_audit(
-                        approval_id=approval.approval_id,
-                        actor_id=approval.approved_by,
-                        decision="DENY",
-                        reason_code="MISSING_GATE_VERDICT",
-                        context=deny_ctx,
-                    )
                 raise ApdContractError(
                     ErrorCode.REQ_PRECONDITION,
                     f"Missing evaluated QualityGateVerdict for run "
@@ -286,6 +286,14 @@ class CutoverAndRollbackManager:
                 "gate_mode": verdict.gate_mode.value,
                 "gate_status": verdict.gate_status.value,
             }
+            if self._repo is not None:
+                self._repo.record_cutover_audit(
+                    approval_id=approval.approval_id,
+                    actor_id=approval.approved_by,
+                    decision="DENY",
+                    reason_code=reason,
+                    context=blocked_ctx,
+                )
             self._record_audit(
                 action=AuditAction.CUTOVER_APPROVED,
                 resource_type="DEPLOYMENT_CUTOVER",
@@ -296,14 +304,6 @@ class CutoverAndRollbackManager:
                 context=blocked_ctx,
                 audit_id=approval.approval_audit_id,
             )
-            if self._repo is not None:
-                self._repo.record_cutover_audit(
-                    approval_id=approval.approval_id,
-                    actor_id=approval.approved_by,
-                    decision="DENY",
-                    reason_code=reason,
-                    context=blocked_ctx,
-                )
             raise ApdContractError(
                 ErrorCode.REQ_PRECONDITION,
                 f"Cutover blocked: gate_mode={verdict.gate_mode.value}, "
@@ -319,12 +319,6 @@ class CutoverAndRollbackManager:
             )
 
         purpose = approval.candidate_version.purpose
-        approved_map = self._approved_versions.setdefault(purpose, {})
-        approved_map.setdefault(approval.rollback_target.version_id, approval.rollback_target)
-        approved_map[approval.candidate_version.version_id] = approval.candidate_version
-        self._active_versions[purpose] = approval.candidate_version
-        self._cutovers_by_approval_id[approval.approval_id] = approval
-
         allow_ctx = {
             "offline_report_task_id": approval.offline_report_task_id,
             "candidate_version_id": approval.candidate_version.version_id,
@@ -340,6 +334,11 @@ class CutoverAndRollbackManager:
                 context=allow_ctx,
                 approval=approval,
             )
+        approved_map = self._approved_versions.setdefault(purpose, {})
+        approved_map.setdefault(approval.rollback_target.version_id, approval.rollback_target)
+        approved_map[approval.candidate_version.version_id] = approval.candidate_version
+        self._active_versions[purpose] = approval.candidate_version
+        self._cutovers_by_approval_id[approval.approval_id] = approval
         self._record_audit(
             action=AuditAction.CUTOVER_APPROVED,
             resource_type="DEPLOYMENT_CUTOVER",
@@ -409,6 +408,14 @@ class CutoverAndRollbackManager:
                 "from_version_id": request.from_version.version_id,
                 "target_version_id": request.target_version.version_id,
             }
+            if self._repo is not None:
+                self._repo.record_rollback_audit(
+                    target_version_id=request.target_version.version_id,
+                    actor_id=request.approved_by,
+                    decision="DENY",
+                    reason_code="TARGET_VERSION_NOT_APPROVED",
+                    context=deny_rb_ctx,
+                )
             self._record_audit(
                 action=AuditAction.VERSION_ROLLED_BACK,
                 resource_type="DEPLOYMENT_VERSION",
@@ -419,14 +426,6 @@ class CutoverAndRollbackManager:
                 context=deny_rb_ctx,
                 audit_id=request.approval_audit_id,
             )
-            if self._repo is not None:
-                self._repo.record_rollback_audit(
-                    target_version_id=request.target_version.version_id,
-                    actor_id=request.approved_by,
-                    decision="DENY",
-                    reason_code="TARGET_VERSION_NOT_APPROVED",
-                    context=deny_rb_ctx,
-                )
             raise ApdContractError(
                 ErrorCode.REQ_PRECONDITION,
                 f"Target version {request.target_version.version_id!r} "
@@ -472,7 +471,6 @@ class CutoverAndRollbackManager:
             )
 
         executed_at = now or datetime.now(UTC)
-        self._active_versions[purpose] = approved_target
         record = RollbackRecord(
             rollback_id=f"rb-{uuid.uuid4().hex[:12]}",
             action=CutoverAction.ROLLBACK,
@@ -498,6 +496,7 @@ class CutoverAndRollbackManager:
                 request=request,
                 record=record,
             )
+        self._active_versions[purpose] = approved_target
         self._rollbacks_by_audit_id[request.approval_audit_id] = (request, record)
         self._record_audit(
             action=AuditAction.VERSION_ROLLED_BACK,

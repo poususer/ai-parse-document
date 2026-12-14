@@ -473,3 +473,143 @@ def test_standalone_reviews_and_unverified_records_rejected_everywhere() -> None
             dataset_key="golden-v2",
         )
     assert exc_ev.value.code == ErrorCode.FIELD_EVIDENCE_INVALID
+
+
+def test_forged_mismatched_pending_review_result_rejected_everywhere() -> None:
+    """R2 regression: mismatched or forged pending.review_result cannot bypass review()."""
+    service = LocalFeedbackService(now_fn=lambda: datetime(2026, 12, 14, 10, 0, tzinfo=UTC))
+    digest = "a" * 64
+    forged_rev = FeedbackReviewResult(
+        correction_id="corr-forged-rr",
+        target_kind=FeedbackTargetKind.PROFILE_FIELD,
+        review_status=ReviewStatus.APPROVED,
+        reviewed_by="reviewer-1",
+        review_audit_id="audit-rev-forged",
+        source_digest=digest,
+        dedup_key=compute_feedback_dedup_key(
+            correction_id="corr-forged-rr",
+            target_kind=FeedbackTargetKind.PROFILE_FIELD,
+            source_digest=digest,
+        ),
+        reviewed_at=datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
+    )
+
+    # 1. register_pending_correction rejects a PENDING record carrying an APPROVED review_result
+    with pytest.raises(ApdContractError) as exc_reg_pending:
+        service.register_pending_correction(
+            PendingCorrectionRecord(
+                correction_id="corr-forged-rr",
+                target_kind=FeedbackTargetKind.PROFILE_FIELD,
+                profile_field_id="pf-1",
+                result_version_id="pv-1",
+                actor_id="operator-1",
+                review_status=ReviewStatus.PENDING,
+                reason="FORGED_RR_ON_PENDING",
+                source_digest=digest,
+                evidence=[EvidenceRef(doc_id="doc-1", page=1, evidence_snippet="SYNTHETIC")],
+                review_result=forged_rev,
+            )
+        )
+    assert exc_reg_pending.value.code == ErrorCode.TASK_STATE_CONFLICT
+    assert "corr-forged-rr" not in service.state.corrections
+
+    # 2. register_pending_correction rejects APPROVED record with unissued review_result
+    with pytest.raises(ApdContractError) as exc_reg_unissued:
+        service.register_pending_correction(
+            PendingCorrectionRecord(
+                correction_id="corr-forged-rr",
+                target_kind=FeedbackTargetKind.PROFILE_FIELD,
+                profile_field_id="pf-1",
+                result_version_id="pv-1",
+                actor_id="operator-1",
+                review_status=ReviewStatus.APPROVED,
+                reviewed_by="reviewer-1",
+                review_audit_id="audit-rev-forged",
+                evidence_verified=True,
+                scope_verified=True,
+                reason="FORGED_APPROVED_WITHOUT_REVIEW",
+                source_digest=digest,
+                evidence=[EvidenceRef(doc_id="doc-1", page=1, evidence_snippet="SYNTHETIC")],
+                review_result=forged_rev,
+            )
+        )
+    assert exc_reg_unissued.value.code == ErrorCode.TASK_STATE_CONFLICT
+
+    # 3. Direct state tampering with mismatched pending.review_result fails all export paths
+    service.register_context(
+        CorrectionExportContext(
+            correction_id="corr-forged-rr",
+            target_kind=FeedbackTargetKind.PROFILE_FIELD,
+            actor_id="operator-1",
+            field_path="company.legal_name",
+            source_company_id="comp-train-1",
+            source_digest=digest,
+            evidence=[EvidenceRef(doc_id="doc-1", page=1, evidence_snippet="SYNTHETIC")],
+            reason="TAMPER_TEST",
+        )
+    )
+    service.state.reviews["corr-forged-rr"] = forged_rev
+    service.state.corrections["corr-forged-rr"] = PendingCorrectionRecord(
+        correction_id="corr-forged-rr",
+        target_kind=FeedbackTargetKind.PROFILE_FIELD,
+        profile_field_id="pf-1",
+        result_version_id="pv-1",
+        actor_id="operator-1",
+        review_status=ReviewStatus.APPROVED,
+        reviewed_by="reviewer-2",  # mismatches forged_rev.reviewed_by="reviewer-1"
+        review_audit_id="audit-rev-other",
+        evidence_verified=True,
+        scope_verified=True,
+        reason="TAMPER_TEST",
+        source_digest=digest,
+        evidence=[EvidenceRef(doc_id="doc-1", page=1, evidence_snippet="SYNTHETIC")],
+        review_result=forged_rev,
+    )
+
+    with pytest.raises(ApdContractError) as exc_exp_state:
+        service.export_approved_from_state(
+            holdout_company_ids=[],
+            base_rule_version="rules@1",
+            dataset_key="golden-v2",
+        )
+    assert exc_exp_state.value.code == ErrorCode.TASK_STATE_CONFLICT
+
+    with pytest.raises(ApdContractError) as exc_exp_direct:
+        service.export_feedback(
+            [forged_rev],
+            holdout_company_ids=[],
+            base_rule_version="rules@1",
+            dataset_key="golden-v2",
+        )
+    assert exc_exp_direct.value.code == ErrorCode.AUTH_FORBIDDEN
+
+    # Same reviewed_by but mismatched review_audit_id / pending.review_result -> TASK_STATE_CONFLICT
+    service.state.corrections["corr-forged-rr"] = PendingCorrectionRecord(
+        correction_id="corr-forged-rr",
+        target_kind=FeedbackTargetKind.PROFILE_FIELD,
+        profile_field_id="pf-1",
+        result_version_id="pv-1",
+        actor_id="operator-1",
+        review_status=ReviewStatus.APPROVED,
+        reviewed_by="reviewer-1",
+        review_audit_id="audit-rev-different",
+        evidence_verified=True,
+        scope_verified=True,
+        reason="TAMPER_AUDIT_ID",
+        source_digest=digest,
+        evidence=[EvidenceRef(doc_id="doc-1", page=1, evidence_snippet="SYNTHETIC")],
+        review_result=forged_rev,
+    )
+    with pytest.raises(ApdContractError) as exc_exp_audit_mismatch:
+        service.export_feedback(
+            [forged_rev],
+            holdout_company_ids=[],
+            base_rule_version="rules@1",
+            dataset_key="golden-v2",
+        )
+    assert exc_exp_audit_mismatch.value.code == ErrorCode.TASK_STATE_CONFLICT
+
+    sft_out = service.prepare_sft_export(approved_reviews=[forged_rev])
+    assert sft_out.approved_correction_count == 0
+    assert sft_out.excluded_unapproved_count == 1
+    assert len(sft_out.records) == 0

@@ -27,6 +27,8 @@ from apd.contracts import (
     ParserEvalItem,
     QualityGatePolicy,
     QualityGatePriorCheck,
+    QualityGateVerdict,
+    RollbackRecord,
     RollbackRequest,
     RollbackTrigger,
     SensitivityLevel,
@@ -552,3 +554,166 @@ def test_cutover_approval_idempotency_and_historical_rollback(
             )
         )
     assert exc_stale_rb.value.code == ErrorCode.REQ_VERSION_CONFLICT
+
+
+def test_cutover_and_rollback_persistence_failure_keeps_memory_unchanged(
+    synthetic_quality_gate_policy: QualityGatePolicy,
+) -> None:
+    """R2 regression: persistence exceptions during cutover/rollback must not drift memory."""
+    from apd.quality.cutover import CutoverAndRollbackManager
+    from apd.quality.gate import QualityGateEvaluator
+
+    class _FailingRepo:
+        def __init__(self) -> None:
+            self.verdicts: dict[str, QualityGateVerdict] = {}
+            self.cutovers: dict[str, CutoverApproval] = {}
+            self.active: dict[ModelPurpose, DeploymentVersionRef] = {}
+            self.approved: dict[ModelPurpose, dict[str, DeploymentVersionRef]] = {}
+            self.rollbacks: dict[str, tuple[RollbackRequest, RollbackRecord]] = {}
+            self.fail_seed = False
+            self.fail_verdict = False
+            self.fail_cutover = False
+            self.fail_rollback = False
+
+        def load_state(
+            self,
+        ) -> tuple[
+            dict[str, QualityGateVerdict],
+            dict[str, CutoverApproval],
+            dict[ModelPurpose, DeploymentVersionRef],
+            dict[ModelPurpose, dict[str, DeploymentVersionRef]],
+            dict[str, tuple[RollbackRequest, RollbackRecord]],
+        ]:
+            return (
+                dict(self.verdicts),
+                dict(self.cutovers),
+                {k: v for k, v in self.active.items()},
+                {p: dict(m) for p, m in self.approved.items()},
+                dict(self.rollbacks),
+            )
+
+        def record_seeded_version(
+            self, version: DeploymentVersionRef, *, set_active: bool = True
+        ) -> None:
+            if self.fail_seed:
+                raise RuntimeError("PG seed write failed")
+            self.approved.setdefault(version.purpose, {})[version.version_id] = version
+            if set_active:
+                self.active[version.purpose] = version
+
+        def record_verdict(self, verdict: QualityGateVerdict) -> None:
+            if self.fail_verdict:
+                raise RuntimeError("PG verdict write failed")
+            self.verdicts[verdict.run_id] = verdict
+
+        def get_verdict(self, run_id: str) -> QualityGateVerdict | None:
+            return self.verdicts.get(run_id)
+
+        def record_cutover_audit(
+            self,
+            *,
+            approval_id: str,
+            actor_id: str,
+            decision: str,
+            reason_code: str,
+            context: dict[str, object],
+            approval: CutoverApproval | None = None,
+        ) -> None:
+            _ = (approval_id, actor_id, reason_code, context)
+            if self.fail_cutover and decision == "ALLOW":
+                raise RuntimeError("PG cutover audit write failed")
+            if decision == "ALLOW" and approval is not None:
+                p = approval.candidate_version.purpose
+                m = self.approved.setdefault(p, {})
+                m.setdefault(approval.rollback_target.version_id, approval.rollback_target)
+                m[approval.candidate_version.version_id] = approval.candidate_version
+                self.active[p] = approval.candidate_version
+                self.cutovers[approval.approval_id] = approval
+
+        def record_rollback_audit(
+            self,
+            *,
+            target_version_id: str,
+            actor_id: str,
+            decision: str,
+            reason_code: str,
+            context: dict[str, object],
+            request: RollbackRequest | None = None,
+            record: RollbackRecord | None = None,
+        ) -> None:
+            _ = (target_version_id, actor_id, reason_code, context)
+            if self.fail_rollback and decision == "ALLOW":
+                raise RuntimeError("PG rollback audit write failed")
+            if decision == "ALLOW" and request is not None and record is not None:
+                p = record.restored_version.purpose
+                self.approved.setdefault(p, {})[record.restored_version.version_id] = (
+                    record.restored_version
+                )
+                self.active[p] = record.restored_version
+                self.rollbacks[request.approval_audit_id] = (request, record)
+
+    repo = _FailingRepo()
+    v1 = _version_ref("ver-1")
+    v2 = _version_ref("ver-2")
+    repo.record_seeded_version(v1, set_active=True)
+
+    mgr = CutoverAndRollbackManager(repository=repo)  # type: ignore[arg-type]
+    assert mgr.get_active_version(ModelPurpose.EXTRACT) == v1
+
+    verdict = QualityGateEvaluator().evaluate_gate(
+        _passing_llm_report("run-v2-fail"),
+        synthetic_quality_gate_policy,
+        _passing_prior_check(),
+        baseline=_passing_llm_report("run-v1-base"),
+    )
+    repo.fail_verdict = True
+    with pytest.raises(RuntimeError, match="PG verdict write failed"):
+        mgr.record_verdict(verdict)
+    assert mgr.get_verdict("run-v2-fail") is None
+    repo.fail_verdict = False
+    mgr.record_verdict(verdict)
+    assert mgr.get_verdict("run-v2-fail") == verdict
+
+    # Cutover persistence fails -> active version, approved list, and audits must remain unchanged
+    repo.fail_cutover = True
+    appr = CutoverApproval(
+        approval_id="appr-fail-1",
+        offline_report_task_id="run-v2-fail",
+        approval_audit_id="audit-fail-1",
+        approved_by="admin-1",
+        approved_at=datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
+        candidate_version=v2,
+        rollback_target=v1,
+    )
+    audit_before = len(mgr.audit_entries)
+    with pytest.raises(RuntimeError, match="PG cutover audit write failed"):
+        mgr.approve_cutover(appr)
+    assert mgr.get_active_version(ModelPurpose.EXTRACT) == v1
+    assert mgr.list_approved_versions(ModelPurpose.EXTRACT) == [v1]
+    assert len(mgr.audit_entries) == audit_before
+
+    # Cutover succeeds once DB recovers, then rollback persistence fails -> active stays v2
+    repo.fail_cutover = False
+    mgr.approve_cutover(appr)
+    assert mgr.get_active_version(ModelPurpose.EXTRACT) == v2
+
+    repo.fail_rollback = True
+    rb_req = RollbackRequest(
+        target_version=v1,
+        from_version=v2,
+        reason_code="DRIFT_ROLLBACK",
+        trigger_source=RollbackTrigger.DRIFT,
+        approved_by="admin-1",
+        approval_audit_id="audit-rb-fail-1",
+    )
+    audit_before_rb = len(mgr.audit_entries)
+    with pytest.raises(RuntimeError, match="PG rollback audit write failed"):
+        mgr.execute_rollback(rb_req)
+    assert mgr.get_active_version(ModelPurpose.EXTRACT) == v2
+    assert len(mgr.audit_entries) == audit_before_rb
+
+    # Retrying after DB recovers succeeds cleanly without idempotency conflict
+    repo.fail_rollback = False
+    rb_rec = mgr.execute_rollback(rb_req)
+    assert rb_rec.restored_version == v1
+    assert mgr.get_active_version(ModelPurpose.EXTRACT) == v1

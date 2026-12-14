@@ -129,6 +129,29 @@ def _default_field_path_for_request(request: FeedbackReviewRequest) -> str:
     return f"template.{request.template_field_id}"
 
 
+def _review_matches_pending_record(
+    pending: PendingCorrectionRecord,
+    review: FeedbackReviewResult,
+) -> bool:
+    """Return True iff `review` strictly matches `pending` fields and deterministic dedup key."""
+    expected_dedup = compute_feedback_dedup_key(
+        correction_id=pending.correction_id,
+        target_kind=pending.target_kind,
+        source_digest=pending.source_digest,
+    )
+    return (
+        review.correction_id == pending.correction_id
+        and review.target_kind == pending.target_kind
+        and review.review_status == pending.review_status
+        and pending.reviewed_by is not None
+        and review.reviewed_by == pending.reviewed_by
+        and pending.review_audit_id is not None
+        and review.review_audit_id == pending.review_audit_id
+        and review.source_digest == pending.source_digest
+        and review.dedup_key == expected_dedup
+    )
+
+
 class LocalFeedbackService:
     """Wave 3 W34 implementation of `FeedbackService` for offline review and export."""
 
@@ -219,6 +242,19 @@ class LocalFeedbackService:
 
     def register_pending_correction(self, record: PendingCorrectionRecord) -> None:
         """Register an unreviewed/pending correction without triggering export."""
+        if record.review_result is not None:
+            recorded = self._state.reviews.get(record.correction_id)
+            if (
+                record.actor_id == record.review_result.reviewed_by
+                or not _review_matches_pending_record(record, record.review_result)
+                or recorded != record.review_result
+            ):
+                raise _feedback_error(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    f"PendingCorrectionRecord {record.correction_id!r} has forged or "
+                    "mismatched review_result",
+                    ref_id=record.correction_id,
+                )
         self._state.corrections[record.correction_id] = record
         if record.context is not None:
             self._state.contexts[record.correction_id] = record.context
@@ -508,6 +544,18 @@ class LocalFeedbackService:
                 f"Pending correction {review.correction_id!r} is not APPROVED",
                 ref_id=review.correction_id,
             )
+        if (
+            pending.review_result is None
+            or pending.review_result != review
+            or not _review_matches_pending_record(pending, review)
+            or self._state.reviews.get(pending.correction_id) != review
+        ):
+            raise _feedback_error(
+                ErrorCode.TASK_STATE_CONFLICT,
+                f"Review {review.correction_id!r} does not match verified "
+                "PendingCorrectionRecord.review_result",
+                ref_id=review.correction_id,
+            )
         return pending
 
     def export_feedback(
@@ -759,24 +807,46 @@ class LocalFeedbackService:
                 skipped_self_review += 1
                 continue
             if corr.review_status == ReviewStatus.PENDING:
+                if corr.review_result is not None:
+                    raise _feedback_error(
+                        ErrorCode.TASK_STATE_CONFLICT,
+                        f"Pending correction {corr_id!r} carries unexpected review_result",
+                        ref_id=corr_id,
+                    )
                 skipped_unreviewed += 1
                 continue
             if corr.review_status == ReviewStatus.REJECTED:
+                if (
+                    corr.review_result is not None
+                    and not _review_matches_pending_record(corr, corr.review_result)
+                ):
+                    raise _feedback_error(
+                        ErrorCode.TASK_STATE_CONFLICT,
+                        f"Rejected correction {corr_id!r} has mismatched review_result",
+                        ref_id=corr_id,
+                    )
                 skipped_rejected += 1
                 continue
             if not corr.evidence_verified or not corr.scope_verified or corr.reviewed_by is None:
                 skipped_unreviewed += 1
                 continue
-            review_obj = corr.review_result or self._state.reviews.get(corr_id)
+            review_obj = corr.review_result
             if review_obj is None or review_obj.review_status != ReviewStatus.APPROVED:
                 skipped_unreviewed += 1
                 continue
-            if (
-                review_obj.reviewed_by == corr.actor_id
-                or review_obj.reviewed_by != corr.reviewed_by
-            ):
+            if review_obj.reviewed_by == corr.actor_id:
                 skipped_self_review += 1
                 continue
+            if (
+                not _review_matches_pending_record(corr, review_obj)
+                or self._state.reviews.get(corr_id) != review_obj
+            ):
+                raise _feedback_error(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    f"Correction {corr_id!r} review_result does not match "
+                    "PendingCorrectionRecord",
+                    ref_id=corr_id,
+                )
             ctx = self._state.contexts.get(corr_id)
             if ctx is not None and ctx.actor_id == review_obj.reviewed_by:
                 skipped_self_review += 1
@@ -979,6 +1049,10 @@ class LocalFeedbackService:
                 or pending.reviewed_by != rev.reviewed_by
                 or not pending.evidence_verified
                 or not pending.scope_verified
+                or pending.review_result is None
+                or pending.review_result != rev
+                or not _review_matches_pending_record(pending, rev)
+                or self._state.reviews.get(rev.correction_id) != rev
             ):
                 excluded_unapproved_count += 1
                 continue

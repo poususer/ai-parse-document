@@ -95,6 +95,7 @@ from apd.storage.models import (
     HumanCorrectionModel,
     LlmEvalRunModel,
     RuleSetModel,
+    TaskModel,
     UserModel,
     UserRoleModel,
 )
@@ -1661,6 +1662,7 @@ def test_wave3_feedback_review_export_postgres_and_sft_jsonl_holdout_isolation(
 def test_wave3_regression_pg_policy_gate_judge_and_restart_cutover_rollback(
     integration_harness: IntegrationHarness,
     isolated_http_stub_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Blocker 1 regression: PG gate policy resolution, Judge+Gate in runner, restart rollback."""
     h = integration_harness
@@ -1970,6 +1972,35 @@ def test_wave3_regression_pg_policy_gate_judge_and_restart_cutover_rollback(
     )
     pg_prompts.publish(ModelPurpose.EXTRACT, prompt_ver)
 
+    # When APD_ALLOW_EXTERNAL_JUDGE=false, client allow_external_judge=True cannot enable Judge
+    monkeypatch.setenv("APD_ALLOW_EXTERNAL_JUDGE", "false")
+    blocked_resp = h.client.post(
+        "/api/v1/eval/llm-runs",
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={
+            "mode": "REGRESSION",
+            "dataset_id": ds_id,
+            "matrix": [
+                {
+                    "parser_version": "local-cpu@1",
+                    "prompt_version": prompt_ver,
+                    "model_name": f"b1-enf-model-{suffix}",
+                    "purpose": "EXTRACT",
+                }
+            ],
+            "gate_policy": enforce_policy_ver,
+            "allow_external_judge": True,
+        },
+    )
+    assert blocked_resp.status_code == 202, blocked_resp.text
+    blocked_tid = blocked_resp.json()["data"]["task_id"]
+    with session_scope(h.container.session_factory) as session:
+        blocked_task = session.get(TaskModel, uuid.UUID(blocked_tid))
+        assert blocked_task is not None
+        assert (blocked_task.snapshot or {}).get("allow_external_judge") is False
+
+    # Enable backend APD_ALLOW_EXTERNAL_JUDGE=true + policy FULL_THREE_LAYER + client request
+    monkeypatch.setenv("APD_ALLOW_EXTERNAL_JUDGE", "true")
     enf_resp = h.client.post(
         "/api/v1/eval/llm-runs",
         headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},

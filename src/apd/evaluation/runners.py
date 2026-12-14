@@ -1327,7 +1327,7 @@ class LlmEvalRunner:
             task_row = session.get(TaskModel, task_uuid)
             snapshot_meta = dict(task_row.snapshot or {}) if task_row else {}
             budget = EvalBudget.model_validate(snapshot_meta.get("budget") or {})
-            run_allow_judge = self._allow_external_judge or bool(
+            run_allow_judge = bool(self._allow_external_judge) and bool(
                 snapshot_meta.get("allow_external_judge", False)
             )
 
@@ -1416,9 +1416,12 @@ class LlmEvalRunner:
         calls_used = 0
         ungrounded_key_number_count = 0
         all_judge_results: list[JudgeEvaluationResult] = []
+        judge_attempted_count = 0
+        judge_failed_count = 0
         blind_judge: BlindJudgeEvaluator | None = None
         if (
             run_allow_judge
+            and resolved_policy.coverage_strategy == CoverageStrategy.FULL_THREE_LAYER
             and max_sens == SensitivityLevel.NON_SENSITIVE
             and self._model_gateway is not None
             and purpose in {ModelPurpose.CLASSIFY, ModelPurpose.EXTRACT, ModelPurpose.MAP}
@@ -1443,6 +1446,7 @@ class LlmEvalRunner:
             )
             outcomes_by_sample: dict[str, LlmSampleOutcome] = {}
             combo_judge_results: list[JudgeEvaluationResult] = []
+            combo_judge_failed = 0
             is_ext_parser = _is_external_parser(
                 combo.parser_version, self._external_parser_versions
             )
@@ -1535,6 +1539,8 @@ class LlmEvalRunner:
                             ungrounded_key_number_count += 1
 
                 sample_judge_res: JudgeEvaluationResult | None = None
+                sample_judge_err: ErrorCode | None = None
+                sample_judge_retryable = False
                 if (
                     blind_judge is not None
                     and outcome.succeeded
@@ -1542,6 +1548,7 @@ class LlmEvalRunner:
                     and req_obj is not None
                     and sample.sensitivity_level == SensitivityLevel.NON_SENSITIVE
                 ):
+                    judge_attempted_count += 1
                     approved_ev: list[EvidenceRef] = [
                         ev for cand in res_obj.candidates for ev in cand.evidence
                     ]
@@ -1556,51 +1563,67 @@ class LlmEvalRunner:
                                     )
                                 )
                     if not approved_ev:
-                        fallback_doc = (
-                            inputs_by_sample[sample.sample_id][0][0]
-                            if inputs_by_sample[sample.sample_id]
-                            else sample.sample_id
-                        )
-                        approved_ev = [
-                            EvidenceRef(
-                                doc_id=fallback_doc,
-                                page=1,
-                                evidence_snippet="IR_VERIFIED_EVIDENCE",
-                            )
-                        ]
-                    cand_out: dict[str, Any] = {
-                        cand.field_path: cand.value for cand in res_obj.candidates
-                    } or dict(res_obj.structured_output)
-                    try:
-                        sample_judge_res = blind_judge.evaluate_judge(
-                            JudgeEvaluationRequest(
-                                judge_request_id=f"jreq-{uuid.uuid4().hex[:12]}",
-                                run_id=task_id,
-                                target_call_id=str(call_uuid),
-                                target_purpose=combo.purpose,  # type: ignore[arg-type]
-                                sensitivity_level=SensitivityLevel.NON_SENSITIVE,
-                                source_refs=list(req_obj.source_refs),
-                                candidate_alias=f"slot-{combo.model_name}",
-                                prompt_text=(
-                                    f"Evaluate {combo.purpose.value} outputs for "
-                                    f"sample {sample.sample_ref}."
-                                ),
-                                approved_evidence=approved_ev,
-                                candidate_output=cand_out,
-                                allow_external_egress=True,
-                            )
-                        )
-                        combo_judge_results.append(sample_judge_res)
-                        all_judge_results.append(sample_judge_res)
-                    except ApdContractError as j_exc:
+                        judge_failed_count += 1
+                        combo_judge_failed += 1
+                        sample_judge_err = ErrorCode.FIELD_EVIDENCE_INVALID
                         errors.append(
                             ErrorItem(
                                 scope=ErrorScope.SAMPLE,
                                 ref_id=sample.sample_id,
-                                code=j_exc.code,
+                                code=sample_judge_err,
                                 retryable=False,
                             )
                         )
+                    else:
+                        cand_out: dict[str, Any] = {
+                            cand.field_path: cand.value for cand in res_obj.candidates
+                        } or dict(res_obj.structured_output)
+                        try:
+                            sample_judge_res = blind_judge.evaluate_judge(
+                                JudgeEvaluationRequest(
+                                    judge_request_id=f"jreq-{uuid.uuid4().hex[:12]}",
+                                    run_id=task_id,
+                                    target_call_id=str(call_uuid),
+                                    target_purpose=combo.purpose,  # type: ignore[arg-type]
+                                    sensitivity_level=SensitivityLevel.NON_SENSITIVE,
+                                    source_refs=list(req_obj.source_refs),
+                                    candidate_alias=f"slot-{combo.model_name}",
+                                    prompt_text=(
+                                        f"Evaluate {combo.purpose.value} outputs for "
+                                        f"sample {sample.sample_ref}."
+                                    ),
+                                    approved_evidence=approved_ev,
+                                    candidate_output=cand_out,
+                                    allow_external_egress=True,
+                                )
+                            )
+                            combo_judge_results.append(sample_judge_res)
+                            all_judge_results.append(sample_judge_res)
+                        except ApdContractError as j_exc:
+                            judge_failed_count += 1
+                            combo_judge_failed += 1
+                            sample_judge_err = j_exc.code
+                            errors.append(
+                                ErrorItem(
+                                    scope=ErrorScope.SAMPLE,
+                                    ref_id=sample.sample_id,
+                                    code=j_exc.code,
+                                    retryable=False,
+                                )
+                            )
+                        except Exception:
+                            judge_failed_count += 1
+                            combo_judge_failed += 1
+                            sample_judge_err = ErrorCode.SYS_UNAVAILABLE
+                            sample_judge_retryable = True
+                            errors.append(
+                                ErrorItem(
+                                    scope=ErrorScope.SAMPLE,
+                                    ref_id=sample.sample_id,
+                                    code=ErrorCode.SYS_UNAVAILABLE,
+                                    retryable=True,
+                                )
+                            )
 
                 # Compute per-sample R, G, total_score and persist ModelCall + LlmEvalScore
                 sample_item, _ = aggregate_llm_metrics(
@@ -1642,6 +1665,8 @@ class LlmEvalRunner:
                         "judge_score": sample_judge_res.judge_score,
                         "rubric_version": sample_judge_res.rubric_version,
                     }
+                elif sample_judge_err is not None:
+                    score_details["judge_error"] = sample_judge_err.value
 
                 with session_scope(self._session_factory) as session:
                     prompt_row = _ensure_prompt_row(
@@ -1736,6 +1761,7 @@ class LlmEvalRunner:
                         except ValueError:
                             judge_call_uuid = None
 
+                    effective_score_err = err_code or sample_judge_err
                     session.add(
                         LlmEvalScoreModel(
                             run_id=task_uuid,
@@ -1750,7 +1776,7 @@ class LlmEvalRunner:
                             ),
                             total_score=Decimal(str(s_total)) if s_total is not None else None,
                             details=score_details,
-                            error_code=err_code.value if err_code else None,
+                            error_code=effective_score_err.value if effective_score_err else None,
                         )
                     )
 
@@ -1775,6 +1801,17 @@ class LlmEvalRunner:
                             retryable=False,
                         )
                     )
+                if sample_judge_err is not None:
+                    evt_list.append(
+                        ErrorEventData(
+                            task_id=task_id,
+                            revision=lease.revision + 1,
+                            code=sample_judge_err,
+                            scope=ErrorScope.SAMPLE,
+                            ref_id=sample.sample_id,
+                            retryable=sample_judge_retryable,
+                        )
+                    )
                 lease.commit_events(
                     status=TaskStatus.RUNNING,
                     stage=TaskStage.SCORE,
@@ -1793,14 +1830,17 @@ class LlmEvalRunner:
                 outcomes_by_sample=outcomes_by_sample,
                 has_gold=True,
             )
-            target_strategy = (
-                CoverageStrategy.FULL_THREE_LAYER
-                if combo_judge_results
-                else resolved_policy.coverage_strategy
+            target_strategy = resolved_policy.coverage_strategy
+            effective_combo_judges = (
+                combo_judge_results
+                if target_strategy == CoverageStrategy.FULL_THREE_LAYER
+                and combo_judge_failed == 0
+                and len(combo_judge_results) == len(sample_specs)
+                else []
             )
             agg_item = apply_judge_results_to_llm_item(
                 agg_item,
-                combo_judge_results,
+                effective_combo_judges,
                 coverage_strategy=target_strategy,
             )
             llm_items.append(agg_item)
@@ -1893,15 +1933,25 @@ class LlmEvalRunner:
                 it.rule_score is not None and it.golden_score is not None for it in llm_items
             )
         else:
-            required_layers_ok = bool(llm_items) and all(
-                it.rule_score is not None
-                and it.golden_score is not None
-                and it.judge_score is not None
-                for it in llm_items
+            required_layers_ok = (
+                bool(llm_items)
+                and judge_failed_count == 0
+                and all(
+                    it.rule_score is not None
+                    and it.golden_score is not None
+                    and it.judge_score is not None
+                    for it in llm_items
+                )
             )
 
-        blind_judge_completed = bool(all_judge_results) and all(
-            it.judge_score is not None for it in llm_items
+        blind_judge_completed = (
+            resolved_policy.coverage_strategy == CoverageStrategy.FULL_THREE_LAYER
+            and blind_judge is not None
+            and judge_failed_count == 0
+            and judge_attempted_count == total_units
+            and len(all_judge_results) == total_units
+            and bool(llm_items)
+            and all(it.judge_score is not None for it in llm_items)
         )
         observed_critical_counts = [
             int(
@@ -1996,9 +2046,16 @@ class LlmEvalRunner:
         for r_item in report_items:
             r_item.gate_status = verdict.gate_status
 
-        reasons: list[str] = [
-            "BLIND_JUDGE_EXECUTED" if blind_judge_completed else "EXTERNAL_JUDGE_NOT_ENABLED"
-        ]
+        if blind_judge_completed:
+            judge_reason = "BLIND_JUDGE_EXECUTED"
+        elif judge_failed_count > 0 or (
+            resolved_policy.coverage_strategy == CoverageStrategy.FULL_THREE_LAYER
+            and blind_judge is not None
+        ):
+            judge_reason = "BLIND_JUDGE_INCOMPLETE"
+        else:
+            judge_reason = "EXTERNAL_JUDGE_NOT_ENABLED"
+        reasons: list[str] = [judge_reason]
         for r in (
             *verdict.hard_failure_reasons,
             *verdict.threshold_failure_reasons,
