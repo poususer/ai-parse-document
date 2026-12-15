@@ -140,19 +140,20 @@ export function Choice({ label, value, options, change }: {
   </div>;
 }
 
-export function FilePicker({ label, accept, onPick, multiple = false }: {
-  label: string; accept: string; onPick: (files: File[]) => void; multiple?: boolean;
+export function FilePicker({ label, accept, onPick, multiple = false, selection }: {
+  label: string; accept: string; onPick: (files: File[]) => void; multiple?: boolean; selection?: File[];
 }) {
   const ref = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
   return <div>
     <input hidden type="file" ref={ref} accept={accept} multiple={multiple} onChange={event => {
       const next = Array.from(event.target.files ?? []);
+      event.target.value = "";
       setFiles(next);
       onPick(next);
     }} />
     <Button className="light line" onClick={() => ref.current?.click()}>{label}<ChevronRight /></Button>
-    {files.map((file,i) => <small key={i}>{file.name}</small>)}
+    {(selection ?? files).map((file,i) => <small key={i}>{safeText(file.name)}</small>)}
   </div>;
 }
 
@@ -165,5 +166,6 @@ export function statusText(status: string) {
   return labels[status] ?? "待确认";
 }
 export function safeText(value?: string | null) {
+  if (value && /^\s*(?:\{\s*"|\[\s*[{"\d])/.test(value)) return "结构化内容";
   return value?.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, "（编号已隐藏）") ?? "";
 }

@@ -7,7 +7,6 @@ import { defaultItems, geometry, hasResult, order, pendingTask, redAlerts, sourc
 import { Button, Dialog, Loading, Stepper, displayValue, percent, rise, safeText, statusText, useData } from "./ui";
 import { Clip, Folder, Page, Traces } from "./Paper";
 import { ReviewPanel, type Panel } from "./ReviewPanel";
-import { Intake } from "./Intake";
 import { Progress } from "./Tasks";
 import { fieldName, templateName } from "./mapping";
 
@@ -31,7 +30,7 @@ async function loadBook(task: Fill) {
   return { task, path, template, report, fields, sheets: preview?.pages ?? [] };
 }
 export type Book = Awaited<ReturnType<typeof loadBook>>;
-type Props = { user: User; taskId: string; choose: (id: string) => void };
+type Props = { intake: () => void; user: User; taskId: string; choose: (id: string) => void };
 type Shelf = { companies: Company[]; tasks: Task[]; templates: Template[] };
 
 export function Workbench(props: Props) {
@@ -46,7 +45,7 @@ export function Workbench(props: Props) {
   return <Volume {...props} key={id} id={id} shelf={shelf.data} reload={shelf.reload} />;
 }
 
-function Volume({ id, shelf, user, choose, reload }: Props & { id: string; shelf: Shelf; reload: () => void }) {
+function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: string; shelf: Shelf; reload: () => void }) {
   const [panel, setPanel] = useState<Panel | null>(null);
   const [focus, setFocus] = useState("");
   const [page, setPage] = useState(0);
@@ -87,7 +86,7 @@ function Volume({ id, shelf, user, choose, reload }: Props & { id: string; shelf
       </div>
       <div className="row tools">
         <Button onClick={() => setPanel("tasks")}><ListFilter />任务 {shelf.tasks.length}</Button>
-        {(operator || reviewer) && <Button onClick={() => setPanel("intake")}>{operator ? "新建填表" : "资料归属"}</Button>}
+        {(operator || reviewer) && <Button onClick={intake}>{operator ? "新建填表" : "资料归属"}</Button>}
         {book && <>
           <Button onClick={() => setPanel("defaults")}><Sparkles />{task?.defaults_applied ? "派生记录" : "套用默认"}<b>{defaults.length}</b></Button>
           <Button className="light" disabled={!sheet} onClick={() => setPanel("preview")}><Eye />预览</Button>
@@ -100,7 +99,7 @@ function Volume({ id, shelf, user, choose, reload }: Props & { id: string; shelf
     {!result.data ? <Loading {...result} /> : !book ? <div className="loading">
       {task && pendingTask(task.status) ? <Progress id={id} done={reload} cancel={operator} />
         : <><h2>{task ? statusText(task.status) : "尚无填表任务"}</h2>
-          {operator && <Button className="primary" onClick={() => setPanel("intake")}>新建填表</Button>}</>}
+          {operator && <Button className="primary" onClick={intake}>新建填表</Button>}</>}
     </div> : <div className="stage">
       <section className="desk" aria-label="申请书稿面">
         {sheet ? <motion.div className="stack" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
@@ -167,7 +166,7 @@ function Volume({ id, shelf, user, choose, reload }: Props & { id: string; shelf
       {panel === "tasks" ? <Dialog key="tasks" title="填表任务" close={() => setPanel(null)}>
         <TaskList shelf={shelf} id={id} open={open} />
         <Button className="light" onClick={reload}>刷新任务</Button>
-      </Dialog> : panel === "intake" ? <Intake key="intake" user={user} {...shelf} open={open} close={() => setPanel(null)} />
+      </Dialog>
         : panel && book && <ReviewPanel key={panel} {...{ book, field, sheet, panel, source, select, defaults, alerts, operator, reviewer, open }}
           close={() => setPanel(null)} />}
     </AnimatePresence>

@@ -7,7 +7,7 @@ import { Page } from "./Paper";
 import { pathName } from "./mapping";
 import { Button, Choice, Dialog, Loading, Stepper, TextBox, displayValue, percent, safeText, useData, useRequest } from "./ui";
 
-export type Panel = "tasks" | "intake" | "preview" | "zoom" | "catalog" | "defaults" | "sign" | "edit" | "report" | "source";
+export type Panel = "tasks" | "preview" | "zoom" | "catalog" | "defaults" | "sign" | "edit" | "report" | "source";
 interface Props {
   panel: Panel; book: Book; field?: Located; sheet?: Sheet; source: number; alerts: string[];
   defaults: Located[]; operator: boolean; reviewer: boolean;
@@ -95,9 +95,17 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
 
 function Evidence({ records, initial, close }: { records: Source[]; initial: number; close: () => void }) {
   const [index, setIndex] = useState(initial);
+  return <Dialog title="原件溯源" close={close} wide>
+    <SourcePreview records={records} index={index} setIndex={setIndex} />
+  </Dialog>;
+}
+
+export function SourcePreview({ records, index, setIndex }: {
+  records: Source[]; index: number; setIndex: (index: number) => void;
+}) {
   const source = records[index]!;
   const path = "/documents/" + source.doc_id;
-  const data = useData(String(index), async () => {
+  const data = useData(path + ":" + index, async () => {
     const params = source.artifact_id ? "?artifact_id=" + encodeURIComponent(source.artifact_id) : "";
     const [preview, page] = await Promise.all([
       get<Preview>(path + "/preview"),
@@ -106,17 +114,17 @@ function Evidence({ records, initial, close }: { records: Source[]; initial: num
     return { sheet: preview.preview_supported && preview.pages.find(s => s.page === source.page),
       bbox: source.bbox ?? page.elements.find(e => e.element_id === source.element_id)?.bbox };
   });
-  return <Dialog title="原件溯源" close={close} wide>
+  return <>
     <div className="row spread"><strong>第 {source.page} 页</strong>
       <Stepper index={index} count={records.length} unit="份" onChange={setIndex} /></div>
     <blockquote>{safeText(source.evidence_snippet ?? source.normalized_value)}</blockquote>
     {!data.data ? <Loading {...data} /> : data.data.sheet ? <div className="proof">
       <Page sheet={data.data.sheet} path={path} bbox={data.data.bbox} />
     </div> : <p>此原件暂不支持水印预览。</p>}
-  </Dialog>;
+  </>;
 }
 
-interface ProfileField {
+export interface ProfileField {
   profile_field_id: string;
   field_path: string;
   normalized_value: unknown;

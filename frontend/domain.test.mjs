@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canPromote, defaultItems, geometry, redAlerts, sources } from "./src/domain.ts";
+import { auditTrack, canPromote, correctionEvidence, defaultItems, geometry, latestSnapshot, progressUpdate, redAlerts, sources, taskPosition } from "./src/domain.ts";
 
 test("PDF rectangles use a bottom-left origin and the server's raster DPI", () => {
   const page = { width: 1275, height: 1650 };
@@ -44,4 +44,43 @@ test("promotion binds an enforceable passing verdict to the same successful offl
     assert.equal(canPromote({ ...report, ...patch }, "PASS"), false);
   }
   assert.equal(canPromote(report, "FAIL"), false);
+});
+
+test("the fill rail distinguishes failure during rendering from completed work", () => {
+  const task = { kind: "FILL", stage: "RENDER", status: "FAILED" };
+  assert.equal(taskPosition(task).position, 4/6);
+  assert.equal(taskPosition({ ...task, status: "PARTIAL_SUCCESS" }).position, 1);
+  assert.deepEqual(taskPosition({ kind: "LLM_EVAL", stage: "MAP", status: "RUNNING" }).stages,
+    ["VALIDATE", "EXTRACT", "MAP", "SCORE", "REPORT"]);
+});
+
+test("polls and SSE cannot undo a cancellation or move back to an earlier revision", () => {
+  const active = { revision: 3, status: "RUNNING", cancel_requested: true };
+  assert.equal(latestSnapshot(active, { revision: 2, status: "RUNNING" }), active);
+  assert.equal(latestSnapshot(active, { revision: 4, status: "RUNNING" }).cancel_requested, true);
+  const end = { revision: 5, status: "CANCELLED" };
+  assert.equal(latestSnapshot(active, end), end);
+  assert.equal(latestSnapshot(end, active), end);
+});
+
+test("only verifiable evidence references enter the correction request", () => {
+  const ref = { doc_id: "doc", artifact_id: "version", page: 2, element_id: "line",
+    evidence_snippet: "Name", bbox: [0,0,.8,.9] };
+  assert.deepEqual(correctionEvidence({ ...ref, normalized_value: "Name", authority_level: 2 }), ref);
+});
+
+test("preview, ticket issuance and actual export are distinct audit events", () => {
+  assert.deepEqual(["PREVIEW_PAGE_VIEW", "DOWNLOAD_ISSUED", "PDF_DOWNLOAD_EXPORT", "AUTH_LOGIN"].map(auditTrack),
+    ["预览", "签发", "下载", "其他"]);
+});
+
+test("server-sent stage and evaluation progress use separate event headers", () => {
+  const task = { task_id: "a", status: "RUNNING", stage: "MAP", revision: 4, completed_units: 0 };
+  const stage = progressUpdate('id: 9\nevent: stage_changed\ndata: {"task_id":"a","stage":"SCORE","revision":5}', task);
+  assert.equal(stage.stage, "SCORE");
+  const next = progressUpdate('event: eval_progress\ndata: {"task_id":"a","revision":6,"completed_units":4}', stage);
+  assert.equal(next.completed_units, 4);
+  assert.equal(next.stage, "SCORE");
+  assert.equal(progressUpdate(": heartbeat", next), undefined);
+  assert.equal(progressUpdate('event: stage_changed\ndata: {"task_id":"b","revision":7}', next), undefined);
 });

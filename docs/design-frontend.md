@@ -17,3 +17,5 @@
 ## 实现锚点
 
 `frontend/src/studio.css` 集中材质与控件状态。入口 `/` 见 App，`/workbench` 见 Workbench、Paper 和 ReviewPanel，`/templates` 见 Templates，`/quality` 见 Quality。三种视图分别以真实水印页、映射关系和评测结果组织阅读顺序，后续页面可自行选择构图、媒介和动效。
+
+`frontend/src/records.css` 延续纸面材质。收件档案 `/intake` 用档案袋投递分片、翻版和对照原件，任务中心 `/tasks` 用刻度轨道呈现实际阶段。评测数据集 `/datasets` 的同一份样本包分出两条评测路径，权限审计 `/access` 的印鉴与时间线分别承载授权和文件流转记录。

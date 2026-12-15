@@ -179,3 +179,50 @@ export function canPromote(report: GateReport | undefined, itemStatus?: string) 
     verdict.gate_status === "PASS" && verdict.can_cutover &&
     !verdict.hard_failure_reasons.length && !verdict.threshold_failure_reasons.length && !verdict.insufficient_reasons.length;
 }
+
+export const tracks = {
+  PARSE: ["VALIDATE", "PARSE", "CLASSIFY", "STORE"],
+  TEMPLATE_IMPORT: ["VALIDATE", "INSPECT", "MAP", "STORE"],
+  FILL: ["VALIDATE", "EXTRACT", "FUSE", "MAP", "RENDER", "VERIFY", "STORE"],
+  PARSER_EVAL: ["VALIDATE", "PARSE", "EXTRACT", "RENDER", "SCORE", "REPORT"],
+  LLM_EVAL: ["VALIDATE", "EXTRACT", "MAP", "SCORE", "REPORT"],
+};
+export interface Snapshot extends Task {
+  kind: keyof typeof tracks;
+  stage: string;
+  revision: number;
+}
+
+export function taskPosition(task: Snapshot) {
+  const stages = tracks[task.kind];
+  const index = Math.max(0, stages.indexOf(task.stage));
+  const finished = hasResult(task.status);
+  return { stages, index, position: finished ? 1 : index / (stages.length - 1) };
+}
+
+// A snapshot may have been requested before a stage event or cancellation arrived.
+export function latestSnapshot(previous: Snapshot, next: Snapshot) {
+  if (previous.revision > next.revision || (!pendingTask(previous.status) && pendingTask(next.status))) return previous;
+  return previous.cancel_requested && pendingTask(next.status) ? { ...next, cancel_requested: true } : next;
+}
+
+// The server puts the event type in the SSE header, outside the JSON payload.
+export function progressUpdate(frame: string, task: Snapshot): Snapshot | undefined {
+  if (!/^event: *(stage_changed|eval_progress)$/m.test(frame)) return;
+  const data = frame.match(/^data: *(.*)$/m)?.[1];
+  if (!data) return;
+  const update = JSON.parse(data);
+  if (update.task_id !== task.task_id) return;
+  return latestSnapshot(task, { ...task, ...update });
+}
+
+export function correctionEvidence({ doc_id, page, element_id, artifact_id, evidence_snippet, bbox }: Source) {
+  return { doc_id, page, element_id, artifact_id, evidence_snippet, bbox };
+}
+
+export function auditTrack(action: string) {
+  if (action === "PREVIEW_PAGE_VIEW") return "预览";
+  if (action === "DOWNLOAD_ISSUED") return "签发";
+  if (action === "PDF_DOWNLOAD_EXPORT") return "下载";
+  return "其他";
+}

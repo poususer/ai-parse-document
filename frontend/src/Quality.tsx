@@ -4,7 +4,6 @@ import { ArrowUpRight, RotateCcw, ShieldCheck } from "lucide-react";
 import { get, list, pages, write } from "./api";
 import { canPromote, hasResult, pendingTask, type GateReport, type Task, type Version } from "./domain";
 import { Button, Choice, Dialog, Loading, Stepper, TextBox, percent, rise, safeText, statusText, useData, useRequest } from "./ui";
-import { Datasets } from "./Datasets";
 import { Progress } from "./Tasks";
 
 function Gauge({ score, passed, title, note }: { score: number | null; passed: boolean; title: string; note: string }) {
@@ -76,26 +75,28 @@ async function loadQuality() {
 }
 type Library = Awaited<ReturnType<typeof loadQuality>>;
 type Section = "模型回归" | "解析对比" | "门禁依据";
-export function Quality() {
+export function Quality({ initial, datasets }: {
+  initial?: { id: string; model: boolean }; datasets: () => void;
+}) {
   const library = useData("quality", loadQuality);
-  const [section, setSection] = useState<Section>();
-  const [selected, setSelected] = useState("");
+  const [section, setSection] = useState<Section | undefined>(initial && (initial.model ? "模型回归" : "解析对比"));
+  const [selected, setSelected] = useState(initial?.id ?? "");
   if (!library.data) return <Loading {...library} />;
   const data = library.data;
   const tab = section ?? (data.llm.length ? "模型回归" : "解析对比");
   const runs = tab === "解析对比" ? data.parser : data.llm;
   const active = runs.find(r => r.task_id === selected) ?? runs.find(r => r.mode === "REGRESSION") ?? runs[0];
   return <Reading key={active?.task_id ?? tab} {...{ data, active, tab, runs }} reload={library.reload}
-    change={setSection} choose={setSelected} />;
+    datasets={datasets} change={setSection} choose={setSelected} />;
 }
 
-function Reading({ data, active, runs, tab, reload, change, choose }: {
-  data: Library; active?: Run; runs: Run[]; tab: Section; reload: () => void;
+function Reading({ datasets, data, active, runs, tab, reload, change, choose }: {
+  datasets: () => void; data: Library; active?: Run; runs: Run[]; tab: Section; reload: () => void;
   change: (value: Section) => void; choose: (id: string) => void;
 }) {
   const { state, points } = data;
   const parser = tab === "解析对比";
-  const [panel, setPanel] = useState<"approve" | "rollback" | "runs" | "samples" | "sets" | "history" | null>(null);
+  const [panel, setPanel] = useState<"approve" | "rollback" | "runs" | "samples" | "history" | null>(null);
   const [index, setIndex] = useState(0);
   const [reason, setReason] = useState("");
   const [scope, setScope] = useState("EXTRACT");
@@ -156,7 +157,7 @@ function Reading({ data, active, runs, tab, reload, change, choose }: {
       <div><h1>评测与门禁</h1><small>{active ? date(active.created_at) + " · " + statusText(detail?.status ?? active.status) : "暂无本类运行"}</small></div>
       <div className="row tools"><Button onClick={() => setPanel("history")}><ShieldCheck />生效历史</Button>
         <Button className="light" onClick={() => setPanel("runs")}>评测记录</Button>
-        <Button className="dark" onClick={() => setPanel("sets")}>数据集与评测</Button></div>
+        <Button className="dark" onClick={datasets}>数据集与评测</Button></div>
     </header>
     <div className="stage secondary">
       <section className="desk">
@@ -213,8 +214,6 @@ function Reading({ data, active, runs, tab, reload, change, choose }: {
         <Button className="light" onClick={reload}>同步最新状态</Button>
       </Dialog>}
       {panel === "samples" && active && <SampleResults id={active.task_id} parser={parser} close={close} />}
-      {panel === "sets" && <Datasets close={close} llm={data.llm} deployed={state.active_versions}
-        started={(id, model) => { choose(id); change(model ? "模型回归" : "解析对比"); reload(); }} />}
       {(panel === "approve" || panel === "rollback") && <Dialog title={panel === "approve" ? "审批切流" : "回滚至已批准版本"} close={close}>
         {panel === "rollback" && <Choice label="历史版本" value={historyTarget?.version_id ?? ""} change={setTarget}
           options={Object.fromEntries(rollback.map(v => [v.version_id,versionLabel(v)]))} />}
