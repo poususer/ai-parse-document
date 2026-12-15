@@ -315,6 +315,7 @@ def test_cross_company_rejection_and_zero_sensitive_egress(
             ),
             [],
             created_by=admin_row.id,
+            snapshot_params={"allow_external_judge": True},
         )
         session.add(
             LlmEvalRunModel(
