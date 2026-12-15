@@ -1,0 +1,181 @@
+export interface Task {
+  task_id: string;
+  status: string;
+  completed_units: number;
+  total_units: number;
+  last_event_id: string;
+  cancel_requested: boolean;
+}
+export interface Fill extends Task {
+  company_id: string | null;
+  base_profile_version_id: string | null;
+  template_id: string;
+  as_of_date: string;
+  defaults_applied: boolean;
+  source_task_id: string | null;
+  task_trust_score: number | null;
+  has_red_alerts: boolean;
+  pdf_available: boolean;
+}
+export interface Company {
+  company_id: string;
+  display_name: string;
+  active_profile_version_id: string | null;
+}
+export interface Profile {
+  profile_version_id: string;
+  version_no: number;
+  batch_id: string | null;
+  as_of_date: string;
+}
+export interface Template {
+  template_id: string;
+  template_key: string;
+  version_no: number;
+  status: string;
+  mode: string;
+  page_count: number;
+  field_count: number;
+  revision: number;
+  created_at: string;
+}
+export interface TemplateDetail extends Template {
+  rule_version: string;
+}
+export interface Rule {
+  enabled: boolean;
+  rule_id: string;
+  rule_version: string;
+  conditions: Record<string, unknown>;
+  value: string;
+}
+export interface Widget {
+  page: number;
+  rect: [number, number, number, number];
+  rotation: number;
+}
+export interface Mapping extends Widget {
+  template_field_id: string;
+  field_id: string;
+  tu: string | null;
+  widgets: Widget[];
+  required: boolean;
+  mapping_status: string;
+  field_paths: string[];
+  transform_id: string | null;
+  parameters: Record<string, unknown>;
+  constraints: { max_length?: number; allowed_values?: string[] };
+  default_rule: Rule | null;
+}
+export interface Source {
+  doc_id: string;
+  page: number;
+  evidence_snippet: string;
+  normalized_value?: string | null;
+  authority_level?: number;
+  artifact_id?: string;
+  element_id?: string;
+  bbox?: number[];
+}
+export interface Conflict {
+  field_path: string;
+  selected_value: string | null;
+  candidates: Source[];
+}
+export interface Field {
+  field_id: string;
+  template_field_id: string;
+  value_source_tier: string;
+  output_value: string | null;
+  render_status: string;
+  confidence_score: number | null;
+  alert_level: string;
+  reason: string | null;
+  evidence: Source[];
+  conflicts: Conflict[];
+  inputs: { field_path: string; profile_field_id: string | null }[];
+}
+export interface Report {
+  items: Field[];
+  conflicts: Conflict[];
+  has_red_alerts: boolean;
+  summary: { verified_count: number; blank_count: number; failed_count: number };
+  missing_required: string[];
+  uncovered_documents: unknown[];
+}
+export interface Sheet { page: number; width: number; height: number }
+export interface Preview { pages: Sheet[]; default_dpi: number; preview_supported?: boolean }
+export interface Located extends Field {
+  name: string;
+  mapping?: Mapping;
+  page: number;
+  pct_rect?: { xPct: number; yPct: number; wPct: number; hPct: number };
+}
+
+export const pendingTask = (status: string) => status === "QUEUED" || status === "RUNNING";
+export const hasResult = (status: string) => status === "SUCCEEDED" || status === "PARTIAL_SUCCESS";
+
+export function sources(field: Field) {
+  const candidates = field.conflicts.flatMap(group => group.candidates);
+  const records = candidates.length ? candidates : field.evidence;
+  return records.filter((source, index) => index === records.findIndex(other =>
+    source.doc_id === other.doc_id && source.page === other.page && source.element_id === other.element_id &&
+    source.evidence_snippet === other.evidence_snippet && source.normalized_value === other.normalized_value));
+}
+export function order(field: Field) {
+  if (field.conflicts.length) return 0;
+  if (field.alert_level === "RED") return field.evidence.length ? 1 : 2;
+  return field.evidence.length ? 3 : field.output_value != null ? 4 : 5;
+}
+export function geometry(widget: Widget, sheet: Sheet, dpi: number) {
+  const [left, bottom, right, top] = widget.rect;
+  const x = dpi / 72 / sheet.width * 100;
+  const y = dpi / 72 / sheet.height * 100;
+  return { xPct: left*x, yPct: 100 - top*y, wPct: (right-left)*x, hPct: (top-bottom)*y };
+}
+
+export function defaultItems(fields: Located[]) {
+  return fields.filter(field => field.mapping?.default_rule?.enabled &&
+    (field.value_source_tier === "TEMPLATE_DEFAULT" ||
+      (field.output_value == null && !field.conflicts.length && !field.evidence.length)));
+}
+export function redAlerts(task: Fill, report: Report, fields: Located[]) {
+  const alerts = fields.filter(f => f.alert_level === "RED").map(f => f.name + " · " + (f.output_value ?? "留空"));
+  if (task.has_red_alerts || report.has_red_alerts) {
+    if (!alerts.length || report.uncovered_documents.length) alerts.push("整份成品与未覆盖资料风险");
+  }
+  return alerts;
+}
+
+export interface Version {
+  purpose: string;
+  version_id: string;
+  parser_version: string;
+  prompt_version: string;
+  model_name: string;
+  model_revision: string;
+  rule_version: string;
+  sensitivity_scope: string;
+  rollbackable: boolean;
+}
+export interface Verdict {
+  run_id: string;
+  gate_mode: string;
+  gate_status: string;
+  can_cutover: boolean;
+  hard_failure_reasons: string[];
+  threshold_failure_reasons: string[];
+  insufficient_reasons: string[];
+}
+export interface GateReport {
+  task_id: string; mode: string; status: string; gate_status: string; gate_mode: string;
+  gate_verdict?: Verdict | null;
+}
+export function canPromote(report: GateReport | undefined, itemStatus?: string) {
+  const verdict = report?.gate_verdict;
+  return !!report && report.mode === "REGRESSION" && report.status === "SUCCEEDED" &&
+    report.gate_mode === "ENFORCE" && report.gate_status === "PASS" && itemStatus === "PASS" &&
+    verdict?.run_id === report.task_id && verdict.gate_mode === "ENFORCE" &&
+    verdict.gate_status === "PASS" && verdict.can_cutover &&
+    !verdict.hard_failure_reasons.length && !verdict.threshold_failure_reasons.length && !verdict.insufficient_reasons.length;
+}

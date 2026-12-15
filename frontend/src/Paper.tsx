@@ -1,7 +1,8 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import type { PdfPageAsset, WorkbenchFieldItem } from "../shared/types";
-import { Button, fieldName, spring } from "./ui";
+import { request } from "./api";
+import type { Located, Sheet } from "./domain";
+import { Button, spring } from "./ui";
 
 export function Folder() {
   return <div className="folder" aria-hidden="true">
@@ -10,7 +11,7 @@ export function Folder() {
       {Array.from({ length: 58 }, (_, index) => <path key={index}
         d={`M -20 ${510 - index * 5} C 100 ${530 + index * 4} 34 ${150 + index * 9} 520 ${200 + index * 10}`} />)}
     </svg>
-    <span>溯页　 /　 CUSTOMS BOND</span>
+    <span>溯页　 /　 DOCUMENTS</span>
     <i />
   </div>;
 }
@@ -28,50 +29,68 @@ export function Clip() {
   </svg>;
 }
 
-type Field = WorkbenchFieldItem;
 
-function location(field: Field) {
-  const { xPct, yPct, wPct, hPct } = field.pct_rect;
-  return { left: xPct + "%", top: yPct + "%", width: wPct + "%", height: hPct + "%" };
+function Raster({ path, title }: { path: string; title: string }) {
+  const [url, setUrl] = useState("");
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl = "";
+    void request(path, { signal: controller.signal }).then(response => response.blob()).then(blob => {
+      if (controller.signal.aborted) return;
+      objectUrl = URL.createObjectURL(blob);
+      setUrl(objectUrl);
+    }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [path, retry]);
+  if (failed) return <Button className="light retry" onClick={() => {
+    setFailed(false); setUrl(""); setRetry(retry + 1);
+  }}>重新加载此页</Button>;
+  return url ? <img src={url} alt={title} draggable={false} onError={() => setFailed(true)} />
+    : <div className="loading">正在调阅水印页</div>;
 }
 
-export function Page({ page, fields, active, select, watermark }: {
-  page: PdfPageAsset; fields: Field[]; active?: Field; select?: (field: Field) => void; watermark?: string;
+export function Page({ path, sheet, fields = [], active, select, bbox }: {
+  path: string; sheet: Sheet; fields?: Located[]; active?: Located;
+  select?: (field: Located) => void; bbox?: number[];
 }) {
-  return <div className="paper" style={{ aspectRatio: page.widthPx / page.heightPx }}>
+  const rect = active?.pct_rect;
+  return <div className="paper" style={{ aspectRatio: sheet.width / sheet.height }}>
     <AnimatePresence initial={false}>
-      <motion.div className="leaf" key={page.page}
+      <motion.div className="leaf" key={path + sheet.page}
         initial={{ opacity: 0, rotate: 3, x: 28 }} animate={{ opacity: 1, rotate: 0, x: 0 }}
         exit={{ opacity: 0, rotate: -6, x: -45 }} transition={{ ...spring, stiffness: 220 }}>
-        <img src={page.imageUrl} alt={`海关担保申请书，第 ${page.page} 页`} draggable={false} />
-        {fields.filter(field => field.page === page.page).map(field => {
-          const value = field.output_value ?? (field.required && !watermark ? "待补充" : "");
-          const style = location(field);
-          return select ? <Button key={field.field_id} style={style}
-            title={fieldName(field)} aria-pressed={field === active} onClick={() => select(field)}
-            className={"hit " + (field.alert_level === "RED" ? "danger" : field.output_value ? "" : "empty")}>
-            {value}
-          </Button> : <span key={field.field_id} className="hit" style={style}>{value}</span>;
+        <Raster path={`${path}/preview/pages/${sheet.page}`} title={`水印预览，第 ${sheet.page} 页`} />
+        {bbox?.length === 4 && <span className="source-box" style={{
+          left: bbox[0]! * 100 + "%", top: bbox[1]! * 100 + "%",
+          width: (bbox[2]! - bbox[0]!) * 100 + "%", height: (bbox[3]! - bbox[1]!) * 100 + "%",
+        }} />}
+        {select && fields.map((field, i) => {
+          if (!field.pct_rect || field.page !== sheet.page) return null;
+          const { xPct, yPct, wPct, hPct } = field.pct_rect;
+          return <Button key={i} style={{ left: xPct+"%", top: yPct+"%", width: wPct+"%", height: hPct+"%" }}
+            title={field.name} aria-pressed={field === active} onClick={() => select(field)}
+            className={"hit " + (field.alert_level === "RED" ? "danger" : field.output_value ? "" : "empty")} />;
         })}
-        {watermark && <div className="watermark" aria-hidden="true">
-          {Array.from({ length: 9 }, (_, index) => <span key={index}>{watermark}</span>)}
-        </div>}
       </motion.div>
     </AnimatePresence>
-    {active && <motion.div className={"lens" + (active.alert_level === "RED" ? " alarm" : "")}
-      initial={false} animate={{ top: active.pct_rect.yPct + active.pct_rect.hPct / 2 + "%" }}
+    {active && rect && <motion.div className={"lens" + (active.alert_level === "RED" ? " alarm" : "")}
+      initial={false} animate={{ top: rect.yPct + rect.hPct / 2 + "%" }}
       transition={{ ...spring, stiffness: 195, damping: 25 }}>
       <motion.strong key={active.field_id} initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-        {active.output_value ?? (active.is_default_applicable ? "可套用默认值" : "暂无依据 · 已留空")}
-      </motion.strong>
-      <span />
+        {active.output_value ?? (active.mapping?.default_rule?.enabled ? "待校验默认值" : "暂无依据 · 已留空")}
+      </motion.strong><span />
     </motion.div>}
   </div>;
 }
 
 type Link = { start: number; top: number; end: number; bottom: number; warning: boolean };
 
-export function Traces({ active, tracing }: { active: Field; tracing: number | null }) {
+export function Traces({ active, tracing }: { active: Located; tracing: number | null }) {
   const [paths, setPaths] = useState<Link[]>([]);
   const svg = useRef<SVGSVGElement>(null);
   const reduced = useReducedMotion();
@@ -80,10 +99,11 @@ export function Traces({ active, tracing }: { active: Field; tracing: number | n
     const paper = root.querySelector(".paper")!;
     const targets = root.querySelectorAll<HTMLElement>("[data-trace]");
     const read = () => {
+      if (!svg.current) return;
       const origin = svg.current!.getBoundingClientRect();
       const sheet = paper.getBoundingClientRect();
       const start = sheet.right - origin.left;
-      const top = sheet.top - origin.top + sheet.height * (active.pct_rect.yPct + active.pct_rect.hPct / 2) / 100;
+      const top = sheet.top - origin.top + sheet.height * (active.pct_rect!.yPct + active.pct_rect!.hPct / 2) / 100;
       setPaths(Array.from(targets, target => {
         const box = target.getBoundingClientRect();
         return { start, top, end: box.left - origin.left, bottom: box.top - origin.top + box.height / 2,
