@@ -2,9 +2,9 @@ import { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowRight, ChevronDown, CircleAlert, Eye, FileText, ListFilter, Maximize2, Pencil, ScanLine, Sparkles, Stamp } from "lucide-react";
 import { get, list, pages, type User } from "./api";
-import { defaultItems, geometry, hasResult, order, pendingTask, redAlerts, sources,
+import { defaultItems, formatBusinessValue, geometry, hasResult, order, pendingTask, redAlerts, sources,
   type Company, type Field, type Fill, type Located, type Mapping, type Preview, type Report, type Task, type Template } from "./domain";
-import { Button, Dialog, Loading, Stepper, displayValue, percent, rise, safeText, statusText, useData } from "./ui";
+import { Button, Dialog, Loading, Stepper, percent, rise, safeText, statusText, useData } from "./ui";
 import { Clip, Folder, Page, Traces } from "./Paper";
 import { ReviewPanel, type Panel } from "./ReviewPanel";
 import { Progress } from "./Tasks";
@@ -66,7 +66,7 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
   const evidence = field ? sources(field) : [];
   const defaults = defaultItems(fields);
   const alerts = book ? redAlerts(book.task, book.report, fields) : [];
-  const heading = displayValue(field?.output_value ?? null);
+  const heading = formatBusinessValue(field?.output_value ?? null);
   const select = (next: Located) => {
     setTracing(null); setFocus(next.field_id); setPage(next.page); setPanel(null);
   };
@@ -124,7 +124,7 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
               <span className={"tag " + (field.alert_level === "RED" ? "bad" : field.alert_level === "YELLOW" ? "warn" : "")}>
                 {field.alert_level === "RED" ? "红色预警" : field.conflicts.length ? "异文" : field.alert_level === "YELLOW" ? "待核实" : "已核验"}
               </span></div>
-            <h2 className={heading.length > 24 ? "long" : heading.length > 14 ? "medium" : ""}>{safeText(heading)}</h2>
+            <h2 className={heading.length > 24 ? "long" : heading.length > 14 ? "medium" : ""}>{heading}</h2>
             <p>{explain(field)}</p>
           </motion.div>
           <div className="row spread caption">
@@ -142,7 +142,7 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
                 <i className="seal"><FileText /></i>
                 <div><strong>{mismatch ? "异文候选" : "原件证据"}</strong>
                   <small>第 {item.page} 页{item.authority_level && " · " + item.authority_level + " 级依据"}</small></div>
-                <b className="ellipsis">{safeText(item.normalized_value ?? item.evidence_snippet) || "查看原件"}</b><Eye />
+                <b className="ellipsis">{formatBusinessValue(item.normalized_value ?? item.evidence_snippet, "") || "查看原件"}</b><Eye />
               </Button>;
             })}
             {!evidence.length && <div className="slip" data-trace={field.alert_level === "RED" ? "warn" : "match"}>

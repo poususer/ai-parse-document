@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { Check, Circle, Download, ShieldAlert } from "lucide-react";
 import { download, get, list, read, write } from "./api";
-import { sources, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
+import { formatBusinessValue, sources, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
 import type { Book } from "./Workbench";
 import { Page } from "./Paper";
 import { pathName } from "./mapping";
-import { Button, Choice, Dialog, Loading, Stepper, TextBox, displayValue, percent, safeText, useData, useRequest } from "./ui";
+import { Button, Choice, Dialog, Loading, Stepper, TextBox, percent, safeText, useData, useRequest } from "./ui";
 
 export type Panel = "tasks" | "preview" | "zoom" | "catalog" | "defaults" | "sign" | "edit" | "report" | "source";
 interface Props {
@@ -33,7 +33,7 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
         onClick={() => setFilter(name)}>{name}</Button>)}</div>
       <div className="scroll">{filtered.map(item => <Button className="line" key={item.field_id} aria-pressed={field === item}
         onClick={() => select(item)}>
-        <div>{item.name}<small>第 {item.page} 页 · {safeText(displayValue(item.output_value))}</small></div>
+        <div>{item.name}<small>第 {item.page} 页 · {formatBusinessValue(item.output_value)}</small></div>
         {item.alert_level === "RED" ? <ShieldAlert className="bad" /> : <span>{percent(item.confidence_score)}</span>}
       </Button>)}</div>
     </Dialog>;
@@ -48,16 +48,16 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
     </div>}
     <h3>异文 · {report.conflicts.length} 组</h3>
     {report.conflicts.map((group,i) => <div className="notice" key={i}>
-      <strong>{pathName(group.field_path)} · 采纳 {safeText(displayValue(group.selected_value))}</strong>
+      <strong>{pathName(group.field_path)} · 采纳 {formatBusinessValue(group.selected_value)}</strong>
       {group.candidates.map((item,j) => <p key={j} className={item.normalized_value !== group.selected_value ? "warn" : ""}>
-        第 {item.page} 页 · {safeText(item.normalized_value ?? item.evidence_snippet)}</p>)}
+        第 {item.page} 页 · {formatBusinessValue(item.normalized_value ?? item.evidence_snippet)}</p>)}
     </div>)}
   </Dialog>;
   if (panel === "defaults") return <Dialog title={task.defaults_applied ? "派生记录" : "套用模板默认项"} close={dismiss}>
     <p>{task.defaults_applied ? "以下内容由本次派生写入。" : "系统会逐项核验条件，只在没有相反证据时补齐空项，并生成独立成品。"}</p>
     {defaults.filter(f => !task.defaults_applied || f.value_source_tier === "TEMPLATE_DEFAULT").map(item =>
       <div className="row spread" key={item.field_id}><strong>{item.name}</strong>
-        {displayValue(item.mapping!.default_rule!.value)}</div>)}
+        {formatBusinessValue(item.mapping!.default_rule!.value)}</div>)}
     {!defaults.length && <p>没有可用的默认项。</p>}
     {message && <p role="alert">{message}</p>}
     {task.source_task_id && <Button className="light" onClick={() => open(task.source_task_id!)}>调阅原稿</Button>}
@@ -72,7 +72,7 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
     <div className="scroll">{alerts.map((label,i) =>
       <Button className="line" key={i} aria-pressed={checked.includes(i)} disabled={pending}
         onClick={() => setChecked(old => old.includes(i) ? old.filter(n => n !== i) : [...old,i])}>
-        {checked.includes(i) ? <Check /> : <Circle />}<div>{safeText(label)}</div>
+        {checked.includes(i) ? <Check /> : <Circle />}<div>{formatBusinessValue(label, "")}</div>
       </Button>)}</div>
     <p>签发后将下载正式 PDF，系统会记录本次导出。</p>
     {message && <p role="status">{message}</p>}
@@ -160,12 +160,12 @@ function Correction({ company, field, close }: { company: string; field: Located
       <h3>第 {current.profile.version_no} 版 · {field.name}</h3>
       <Choice label="修正项" options={Object.fromEntries(current.inputs.map(i => [i.field_path,pathName(i.field_path)]))}
         value={target} change={next => { setTarget(next); setValue(""); setCandidate(undefined); }} />
-      {item && <p>当前值　{typeof item.normalized_value === "string" ? safeText(item.normalized_value) : "请核对原件"}</p>}
+      {item && <p>当前值　{typeof item.normalized_value === "string" ? formatBusinessValue(item.normalized_value) : "请核对原件"}</p>}
       {alternatives.length > 0 && <div className="notice">
         <strong>选用异文依据</strong>
         {alternatives.map((record, i) => <Button key={i} className="line" aria-pressed={candidate === record}
           onClick={() => { setCandidate(record); setValue(record.normalized_value!); }}>
-          <div>{safeText(record.normalized_value)}<small>第 {record.page} 页 · {safeText(record.evidence_snippet)}</small></div>
+          <div>{formatBusinessValue(record.normalized_value)}<small>第 {record.page} 页 · {safeText(record.evidence_snippet)}</small></div>
         </Button>)}
         {candidate && <Button onClick={() => setCandidate(undefined)}>恢复档案依据</Button>}
       </div>}

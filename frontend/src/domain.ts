@@ -139,8 +139,31 @@ export function defaultItems(fields: Located[]) {
     (field.value_source_tier === "TEMPLATE_DEFAULT" ||
       (field.output_value == null && !field.conflicts.length && !field.evidence.length)));
 }
+function safeDisplayText(value: string) {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") return "结构化内容";
+    } catch {
+      if (/^\s*(?:\{\s*"|\[\s*[{"\d])/.test(trimmed)) return "结构化内容";
+    }
+  }
+  return value.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, "（编号已隐藏）");
+}
+export function formatBusinessValue(value: unknown, fallback = "留空") {
+  if (value == null) return fallback;
+  if (typeof value === "boolean") return value ? "是" : "否";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : fallback;
+  if (typeof value !== "string") return "结构化内容";
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  if (/^(?:y|yes|true)$/i.test(trimmed)) return "是";
+  if (/^(?:n|no|false)$/i.test(trimmed)) return "否";
+  return safeDisplayText(value) || fallback;
+}
 export function redAlerts(task: Fill, report: Report, fields: Located[]) {
-  const alerts = fields.filter(f => f.alert_level === "RED").map(f => f.name + " · " + (f.output_value ?? "留空"));
+  const alerts = fields.filter(f => f.alert_level === "RED").map(f => f.name + " · " + formatBusinessValue(f.output_value));
   if (task.has_red_alerts || report.has_red_alerts) {
     if (!alerts.length || report.uncovered_documents.length) alerts.push("整份成品与未覆盖资料风险");
   }

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { request } from "./api";
-import type { Located, Sheet } from "./domain";
+import { formatBusinessValue, type Located, type Sheet } from "./domain";
 import { Button, spring } from "./ui";
 
 export function Folder() {
@@ -82,7 +82,9 @@ export function Page({ path, sheet, fields = [], active, select, bbox }: {
       initial={false} animate={{ top: rect.yPct + rect.hPct / 2 + "%" }}
       transition={{ ...spring, stiffness: 195, damping: 25 }}>
       <motion.strong key={active.field_id} initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-        {active.output_value ?? (active.mapping?.default_rule?.enabled ? "待校验默认值" : "暂无依据 · 已留空")}
+        {active.output_value != null
+          ? formatBusinessValue(active.output_value)
+          : active.mapping?.default_rule?.enabled ? "待校验默认值" : "暂无依据 · 已留空"}
       </motion.strong><span />
     </motion.div>}
   </div>;

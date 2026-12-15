@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { auditTrack, canPromote, correctionEvidence, defaultItems, geometry, latestSnapshot, progressUpdate, redAlerts, sources, taskPosition } from "./src/domain.ts";
+import { auditTrack, canPromote, correctionEvidence, defaultItems, formatBusinessValue, geometry, latestSnapshot, progressUpdate, redAlerts, sources, taskPosition } from "./src/domain.ts";
 
 test("PDF rectangles use a bottom-left origin and the server's raster DPI", () => {
   const page = { width: 1275, height: 1650 };
@@ -30,6 +30,45 @@ test("signing requires a separate check per red field, with a fallback for docum
   assert.deepEqual(redAlerts({}, report, fields), ["甲 · 留空", "乙 · 留空"]);
   assert.equal(redAlerts({}, report, []).length, 1);
   assert.equal(redAlerts({}, { ...report, has_red_alerts: false }, []).length, 0);
+});
+
+test("business values localize boolean enums and preserve readable text", () => {
+  for (const [input, expected] of [
+    ["Y", "是"], ["y", "是"], ["Yes", "是"], ["yes", "是"], ["YES", "是"], ["true", "是"], ["True", "是"], [true, "是"],
+    ["N", "否"], ["n", "否"], ["No", "否"], ["no", "否"], ["NO", "否"], ["false", "否"], ["False", "否"], [false, "否"],
+  ]) {
+    assert.equal(formatBusinessValue(input), expected);
+  }
+  assert.equal(formatBusinessValue(null), "留空");
+  assert.equal(formatBusinessValue("   "), "留空");
+  assert.equal(formatBusinessValue("", "暂无依据"), "暂无依据");
+  assert.equal(formatBusinessValue("正常文本"), "正常文本");
+});
+
+test("business values hide raw JSON objects, arrays and UUID identifiers", () => {
+  for (const input of ['{"flag":"Y"}', '{ "name": "张三" }', "[1,2,3]", '["Y","N"]', '[{"a":1}]', "{}", "[]"]) {
+    assert.equal(formatBusinessValue(input), "结构化内容");
+  }
+  const uuid = "123e4567-e89b-12d3-a456-426614174000";
+  assert.equal(formatBusinessValue(uuid), "（编号已隐藏）");
+  assert.equal(formatBusinessValue(`凭证 ${uuid.toUpperCase()} 已归档`), "凭证 （编号已隐藏） 已归档");
+});
+
+test("red alerts format field values before presenting signing confirmations", () => {
+  const report = { uncovered_documents: [], has_red_alerts: false };
+  const fields = [
+    { alert_level: "RED", name: "声明一", output_value: "Y" },
+    { alert_level: "RED", name: "声明二", output_value: "N" },
+    { alert_level: "RED", name: "声明三", output_value: "Yes" },
+    { alert_level: "RED", name: "声明四", output_value: "No" },
+    { alert_level: "RED", name: "明细", output_value: '{"amount":100}' },
+    { alert_level: "RED", name: "编号", output_value: "123e4567-e89b-12d3-a456-426614174000" },
+    { alert_level: "YELLOW", name: "忽略", output_value: "Y" },
+  ];
+  assert.deepEqual(redAlerts({}, report, fields), [
+    "声明一 · 是", "声明二 · 否", "声明三 · 是", "声明四 · 否",
+    "明细 · 结构化内容", "编号 · （编号已隐藏）",
+  ]);
 });
 
 test("promotion binds an enforceable passing verdict to the same successful offline run", () => {

@@ -2,10 +2,10 @@ import { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowDown, Check, ChevronDown, ChevronRight, FileCheck2, GitBranch, Network, SlidersHorizontal } from "lucide-react";
 import { digest, list, read, write } from "./api";
-import type { Mapping, Rule, Task, Template, TemplateDetail } from "./domain";
+import { formatBusinessValue, type Mapping, type Rule, type Task, type Template, type TemplateDetail } from "./domain";
 import { fieldName, pathName, standardPaths, templateName, transforms } from "./mapping";
 import { Progress } from "./Tasks";
-import { Button, Choice, Dialog, FilePicker, Loading, Switch, TextBox, displayValue, rise, statusText, useData, useRequest } from "./ui";
+import { Button, Choice, Dialog, FilePicker, Loading, Switch, TextBox, rise, statusText, useData, useRequest } from "./ui";
 
 export function Templates({ admin }: { admin: boolean }) {
   const [id, setId] = useState("");
@@ -108,7 +108,7 @@ function Blueprint({ current, family, choose, admin, refresh }: {
                 <small>第 {field.page} 页 · {field.required ? "必填" : "选填"}
                   {field.constraints.max_length && " · 最多 " + field.constraints.max_length + " 字符"}</small>
                 <h2>{name(field)}</h2>
-                {rule && <Switch label={"默认填入「" + displayValue(rule.value) + "」"} checked={rule.enabled}
+                {rule && <Switch label={"默认填入「" + formatBusinessValue(rule.value) + "」"} checked={rule.enabled}
                   disabled={!editable || !draft || pending} onChange={enabled => void run(async () => {
                     await write(path + "/fields/" + field.template_field_id, {
                       ...mappingBody(field), mapping_status: field.mapping_status, default_rule: { ...rule, enabled },
