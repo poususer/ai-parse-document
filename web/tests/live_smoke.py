@@ -118,7 +118,10 @@ def run(page: Page) -> None:
     login("ADMIN")
     expect(page.locator('nav a[href="#companies"]')).to_have_count(0)
     click("importTemplate")
-    blank = next((Path(__file__).resolve().parents[2] / "docs").glob("Customs_Bond*.pdf"))
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    blank = docs / "Customs_Bond_Client_Application_Fillable空白表格.pdf"
+    if not blank.is_file() or blank.is_symlink():
+        raise FileNotFoundError("The tracked blank Customs Bond template is required")
     page.set_input_files("#pdf", blank)
     page.fill("#templateKey", "Customs Bond")
     click("sendTemplate")
