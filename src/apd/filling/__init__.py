@@ -32,6 +32,8 @@ from apd.filling.schemas import (
     PreviewPageDimension,
     ProfileFieldItem,
     ProfileVersionListItem,
+    UpdateFillApplicationRequest,
+    UpdateFillApplicationResponse,
 )
 from apd.filling.service import (
     DownloadStreamResult,
@@ -67,6 +69,8 @@ __all__ = [
     "PreviewPageStreamResult",
     "ProfileFieldItem",
     "ProfileVersionListItem",
+    "UpdateFillApplicationRequest",
+    "UpdateFillApplicationResponse",
     "create_filling_router",
     "create_templates_filling_app",
     "decrypt_task_context_payload",

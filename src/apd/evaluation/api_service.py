@@ -51,8 +51,10 @@ from apd.evaluation.schemas import (
     CreateEvalDatasetRequest,
     CreateLlmEvalRunRequest,
     CreateParserEvalRunRequest,
+    DeleteEvalSampleData,
     EvalDatasetSummary,
     EvalGoldManifest,
+    EvalReleaseQueueItem,
     EvalSampleCreatedData,
     EvalSampleListItem,
     EvalSampleMetadataRequest,
@@ -69,11 +71,12 @@ from apd.evaluation.schemas import (
     ParserEvalRunDetailData,
     ParserEvalRunListItem,
     ParserReportItemView,
+    PatchEvalSampleRequest,
     ReleaseSampleData,
     ReleaseSampleRequest,
 )
 from apd.evaluation.service import _is_external_parser
-from apd.policy import AccessContext, Permission, enforce_eval_judge_egress
+from apd.policy import AccessContext, Permission, authorize, enforce_eval_judge_egress
 from apd.storage import (
     AuditLogRepository,
     OutboxDispatcher,
@@ -177,6 +180,122 @@ def _validate_limit(limit: int) -> None:
             ErrorCode.REQ_INVALID,
             "limit must be between 1 and 100",
         )
+
+
+def _resolve_uploaded_input_media_type(
+    data: bytes,
+    filename: str | None,
+    media_type: str | None,
+) -> str:
+    if not data:
+        raise ApdContractError(
+            ErrorCode.REQ_INVALID,
+            "Uploaded input/redacted file must not be empty",
+        )
+    mt = (media_type or "").split(";", 1)[0].strip().lower()
+    fname = (filename or "").lower()
+    if data.startswith(b"%PDF-"):
+        return "application/pdf"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if mt in {"application/pdf", "image/png", "image/jpeg", "image/jpg"} or fname.endswith(
+        (".pdf", ".png", ".jpg", ".jpeg")
+    ):
+        raise ApdContractError(
+            ErrorCode.REQ_INVALID,
+            "Uploaded binary file failed magic-header validation",
+        )
+    if mt == "application/json" or fname.endswith(".json"):
+        try:
+            json.loads(data.decode("utf-8"))
+        except Exception as exc:
+            raise ApdContractError(
+                ErrorCode.REQ_INVALID,
+                f"Uploaded JSON input is invalid: {exc}",
+            ) from exc
+        return "application/json"
+    if mt in {"", "text/plain", "application/octet-stream"} or fname.endswith(".txt"):
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ApdContractError(
+                ErrorCode.REQ_INVALID,
+                "Unsupported binary input media type (expected PDF/PNG/JPEG/JSON/TXT)",
+            ) from exc
+        return "text/plain"
+    raise ApdContractError(
+        ErrorCode.REQ_INVALID,
+        f"Unsupported uploaded input media type: {mt!r}",
+    )
+
+
+def _resolve_redacted_flag(
+    *,
+    explicit_flag: bool | None,
+    tags: dict[str, Any],
+    redacted_file_uploaded: bool,
+) -> bool:
+    if redacted_file_uploaded and explicit_flag is False:
+        raise ApdContractError(
+            ErrorCode.REQ_INVALID,
+            "redacted_file upload conflicts with redacted_copy=false",
+        )
+    if explicit_flag is not None:
+        return bool(explicit_flag)
+    if "redacted_copy" in tags:
+        return bool(tags.get("redacted_copy"))
+    return redacted_file_uploaded
+
+
+def _compute_sample_release_meta(
+    tags: dict[str, Any] | None,
+    release_audit_id: uuid.UUID | None,
+) -> tuple[bool, bool, str | None, str]:
+    raw_tags = tags or {}
+    has_gold_pdf = bool(raw_tags.get("_has_gold_pdf"))
+    redacted_copy = bool(raw_tags.get("redacted_copy"))
+    raw_dec = raw_tags.get("release_decision")
+    release_decision = str(raw_dec) if isinstance(raw_dec, str) else None
+    if not redacted_copy:
+        release_status = "NOT_REQUIRED"
+    elif release_audit_id is not None and release_decision == "APPROVE":
+        release_status = "APPROVED"
+    elif release_decision == "REJECT":
+        release_status = "REJECTED"
+    else:
+        release_status = "PENDING"
+    return has_gold_pdf, redacted_copy, release_decision, release_status
+
+
+def _public_sample_tags(tags: dict[str, Any] | None) -> dict[str, Any]:
+    return {k: v for k, v in (tags or {}).items() if not k.startswith("_")}
+
+
+def _compute_sample_hash_hex(
+    *,
+    sample_ref: str,
+    split: EvalSplit,
+    in_obj_sha: str,
+    gold_sha: str,
+    gold_pdf_sha: str | None,
+    template_id: str | None,
+) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "sample_ref": sample_ref,
+                "split": split.value,
+                "input_sha256": in_obj_sha,
+                "gold_sha256": gold_sha,
+                "gold_pdf_sha256": gold_pdf_sha,
+                "template_id": template_id,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _store_sample_asset(
@@ -586,8 +705,297 @@ class EvaluationApiService:
             return items, {"next_cursor": next_cursor, "has_more": has_more, "limit": limit}
 
     # ------------------------------------------------------------------
-    # §5.1.3 POST /eval/datasets/{dataset_id}/samples
+    # §5.1.3 POST /eval/datasets/{dataset_id}/samples (+ PUT / PATCH / DELETE / queue)
     # ------------------------------------------------------------------
+
+    def _prepare_gold_assets(
+        self,
+        *,
+        dataset_id: str,
+        sample_id: str,
+        effective_sens: SensitivityLevel,
+        tpl_schema: Any,
+        gold_bytes: bytes | None,
+        gold_pdf_bytes: bytes | None,
+        existing_gold_sha: str = "",
+        existing_gold_pdf_sha: str | None = None,
+    ) -> tuple[uuid.UUID | None, str, bool, str | None]:
+        existing_gold: EvalGoldManifest | None = None
+        if gold_bytes is not None:
+            try:
+                parsed_gold = json.loads(gold_bytes.decode("utf-8"))
+                existing_gold = EvalGoldManifest.model_validate(parsed_gold)
+            except Exception as exc:
+                raise ApdContractError(
+                    ErrorCode.EVAL_DATASET_INVALID,
+                    f"Invalid gold JSON payload: {exc}",
+                ) from exc
+
+        gold_pdf_sha: str | None = existing_gold_pdf_sha
+        gold_pdf_obj_id: str | None = None
+        has_gold_pdf = False
+        paired_manifest: EvalGoldManifest | None
+        if gold_pdf_bytes is not None:
+            pdf_fields = extract_gold_pdf_field_values(gold_pdf_bytes)
+            stored_pdf = _store_sample_asset(
+                self._container.object_store,
+                dataset_id=dataset_id,
+                sample_id=sample_id,
+                kind="gold_pdf",
+                data=gold_pdf_bytes,
+                media_type="application/pdf",
+                sensitivity_level=effective_sens,
+                purpose=ObjectPurpose.EVAL_GOLD,
+            )
+            gold_pdf_obj_id = stored_pdf.object_id
+            gold_pdf_sha = stored_pdf.sha256
+            has_gold_pdf = True
+            paired_manifest = pair_gold_pdf_with_template(pdf_fields, tpl_schema, existing_gold)
+            paired_manifest = paired_manifest.model_copy(
+                update={
+                    "gold_pdf_object_id": gold_pdf_obj_id,
+                    "gold_pdf_sha256": gold_pdf_sha,
+                }
+            )
+        else:
+            paired_manifest = existing_gold
+
+        gold_obj_uuid: uuid.UUID | None = None
+        gold_sha = existing_gold_sha
+        if paired_manifest is not None:
+            gold_manifest_bytes = paired_manifest.model_dump_json().encode("utf-8")
+            stored_gold = _store_sample_asset(
+                self._container.object_store,
+                dataset_id=dataset_id,
+                sample_id=sample_id,
+                kind="gold",
+                data=gold_manifest_bytes,
+                media_type="application/json",
+                sensitivity_level=effective_sens,
+                purpose=ObjectPurpose.EVAL_GOLD,
+            )
+            gold_obj_uuid = uuid.UUID(stored_gold.object_id)
+            gold_sha = stored_gold.sha256
+        return gold_obj_uuid, gold_sha, has_gold_pdf, gold_pdf_sha
+
+    def _validate_sample_inputs(
+        self,
+        session: Session,
+        *,
+        request_id: uuid.UUID,
+        subject: AuthenticatedSubject,
+        ds_kind: EvalDatasetKind,
+        metadata: EvalSampleMetadataRequest,
+        gold_bytes: bytes | None,
+        gold_pdf_bytes: bytes | None,
+        input_file_bytes: bytes | None,
+        input_filename: str | None,
+        input_media_type: str | None,
+        redacted_file_uploaded: bool,
+        require_gold_if_golden: bool = True,
+    ) -> tuple[
+        uuid.UUID | None,
+        uuid.UUID | None,
+        str,
+        list[dict[str, Any]],
+        SensitivityLevel,
+        uuid.UUID | None,
+        Any,
+        bool,
+        str | None,
+    ]:
+        if (
+            metadata.batch_id is None
+            and metadata.input_object_id is None
+            and input_file_bytes is None
+        ):
+            raise ApdContractError(
+                ErrorCode.REQ_INVALID,
+                "Sample requires batch_id, input_object_id, or uploaded input/redacted file",
+            )
+
+        uploaded_mt: str | None = None
+        if input_file_bytes is not None:
+            uploaded_mt = _resolve_uploaded_input_media_type(
+                input_file_bytes, input_filename, input_media_type
+            )
+
+        is_redacted = _resolve_redacted_flag(
+            explicit_flag=metadata.redacted_copy,
+            tags=metadata.tags,
+            redacted_file_uploaded=redacted_file_uploaded,
+        )
+
+        batch_uuid: uuid.UUID | None = None
+        batch_sens: SensitivityLevel | None = None
+        input_obj_uuid: uuid.UUID | None = None
+        batch_doc_manifest: list[dict[str, Any]] = []
+
+        if metadata.batch_id is not None:
+            batch_uuid = _parse_uuid(metadata.batch_id, field_name="batch_id")
+            batch = session.get(UploadBatchModel, batch_uuid)
+            if batch is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Batch not found")
+            if batch.status != "SEALED":
+                raise ApdContractError(
+                    ErrorCode.EVAL_DATASET_INVALID,
+                    "Source batch must be SEALED before adding to evaluation dataset",
+                )
+            batch_sens = SensitivityLevel(batch.sensitivity_level)
+            if (
+                batch_sens == SensitivityLevel.SENSITIVE
+                and batch.company_id is not None
+                and batch.uploaded_by != subject.user_uuid
+            ):
+                authorize_and_audit(
+                    session,
+                    container=self._auth,
+                    request_id=request_id,
+                    subject=subject,
+                    context=AccessContext(
+                        permission=Permission.COMPANY_DATA_READ,
+                        company_id=str(batch.company_id),
+                        batch_id=str(batch.id),
+                        uploaded_by=str(batch.uploaded_by),
+                        sensitivity_level=batch_sens,
+                        resource_id=str(batch.id),
+                    ),
+                    audit_action="EVAL_SAMPLE_SOURCE_READ",
+                    resource_type="UPLOAD_BATCH",
+                    resource_uuid=batch.id,
+                    company_uuid=batch.company_id,
+                    sensitivity_level=batch_sens,
+                )
+            docs = session.execute(
+                sa.select(DocumentModel, ObjectModel)
+                .join(ObjectModel, DocumentModel.object_id == ObjectModel.id)
+                .where(
+                    DocumentModel.batch_id == batch.id,
+                    DocumentModel.upload_status == "READY",
+                )
+                .order_by(DocumentModel.created_at.asc(), DocumentModel.id.asc())
+            ).all()
+            if not docs:
+                raise ApdContractError(
+                    ErrorCode.EVAL_DATASET_INVALID,
+                    "Batch contains no READY documents",
+                )
+            for doc, obj in docs:
+                batch_doc_manifest.append(
+                    {
+                        "doc_id": str(doc.id),
+                        "object_id": str(obj.id),
+                        "version_id": obj.version_id,
+                        "sha256": bytes32_to_hex(obj.sha256),
+                        "media_type": obj.media_type,
+                        "sensitivity_level": obj.sensitivity_level,
+                    }
+                )
+            if len(docs) == 1 and metadata.input_object_id is None and input_file_bytes is None:
+                input_obj_uuid = docs[0][1].id
+
+        in_obj_sha = ""
+        in_obj_sens = SensitivityLevel.NON_SENSITIVE
+        if input_file_bytes is not None:
+            # Uploaded sample/redacted file sets NON_SENSITIVE unless marked SENSITIVE.
+            declared_tag_sens = metadata.tags.get("sensitivity_level")
+            if is_redacted and declared_tag_sens == SensitivityLevel.SENSITIVE.value:
+                raise ApdContractError(
+                    ErrorCode.EVAL_DATASET_INVALID,
+                    "redacted_copy sample cannot carry sensitivity_level=SENSITIVE",
+                )
+            effective_sens = (
+                SensitivityLevel.SENSITIVE
+                if (not is_redacted and declared_tag_sens == SensitivityLevel.SENSITIVE.value)
+                else SensitivityLevel.NON_SENSITIVE
+            )
+            in_obj_sha = sha256_hex(input_file_bytes)
+        else:
+            if metadata.input_object_id is not None:
+                input_obj_uuid = _parse_uuid(
+                    metadata.input_object_id, field_name="input_object_id"
+                )
+                in_obj = session.get(ObjectModel, input_obj_uuid)
+                if in_obj is None:
+                    raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Input object not found")
+                in_obj_sens = SensitivityLevel(in_obj.sensitivity_level)
+                in_obj_sha = bytes32_to_hex(in_obj.sha256)
+            elif input_obj_uuid is not None:
+                in_obj = session.get(ObjectModel, input_obj_uuid)
+                assert in_obj is not None
+                in_obj_sens = SensitivityLevel(in_obj.sensitivity_level)
+                in_obj_sha = bytes32_to_hex(in_obj.sha256)
+            else:
+                in_obj_sens = (
+                    SensitivityLevel.SENSITIVE
+                    if any(
+                        d["sensitivity_level"] == SensitivityLevel.SENSITIVE.value
+                        for d in batch_doc_manifest
+                    )
+                    else SensitivityLevel.NON_SENSITIVE
+                )
+
+            effective_sens = (
+                SensitivityLevel.SENSITIVE
+                if (
+                    batch_sens == SensitivityLevel.SENSITIVE
+                    or in_obj_sens == SensitivityLevel.SENSITIVE
+                    or any(
+                        d["sensitivity_level"] == SensitivityLevel.SENSITIVE.value
+                        for d in batch_doc_manifest
+                    )
+                )
+                else SensitivityLevel.NON_SENSITIVE
+            )
+            declared_tag_sens = metadata.tags.get("sensitivity_level")
+            if (
+                declared_tag_sens == SensitivityLevel.NON_SENSITIVE.value
+                and effective_sens == SensitivityLevel.SENSITIVE
+            ):
+                raise ApdContractError(
+                    ErrorCode.EVAL_DATASET_INVALID,
+                    "Sample cannot downgrade sensitivity below source batch/object",
+                )
+            if is_redacted and effective_sens == SensitivityLevel.SENSITIVE:
+                raise ApdContractError(
+                    ErrorCode.EVAL_DATASET_INVALID,
+                    "Cannot mark a raw SENSITIVE source as redacted_copy "
+                    "without uploading a redacted_file",
+                )
+
+        tpl_uuid: uuid.UUID | None = None
+        tpl_schema = None
+        if metadata.template_id is not None:
+            tpl_uuid = _parse_uuid(metadata.template_id, field_name="template_id")
+            tpl_schema, _ = load_template_schema_and_source(
+                session,
+                self._container.object_store,
+                tpl_uuid,
+                LocalTemplateRegistry(self._container.object_store),
+            )
+
+        if (
+            require_gold_if_golden
+            and ds_kind == EvalDatasetKind.GOLDEN
+            and gold_bytes is None
+            and gold_pdf_bytes is None
+        ):
+            raise ApdContractError(
+                ErrorCode.EVAL_DATASET_INVALID,
+                "GOLDEN dataset sample requires gold JSON or gold_pdf attachment",
+            )
+
+        return (
+            batch_uuid,
+            input_obj_uuid,
+            in_obj_sha,
+            batch_doc_manifest,
+            effective_sens,
+            tpl_uuid,
+            tpl_schema,
+            is_redacted,
+            uploaded_mt,
+        )
 
     def add_sample(
         self,
@@ -600,6 +1008,10 @@ class EvaluationApiService:
         gold_pdf_bytes: bytes | None,
         idempotency_key: str | None,
         actual_path: str,
+        input_file_bytes: bytes | None = None,
+        input_filename: str | None = None,
+        input_media_type: str | None = None,
+        redacted_file_uploaded: bool = False,
     ) -> EvalSampleCreatedData:
         idem_key = self._auth.idempotency_service.require_key(idempotency_key)
         ds_uuid = _parse_uuid(dataset_id, field_name="dataset_id")
@@ -610,6 +1022,10 @@ class EvaluationApiService:
                 "gold_pdf_sha256": (
                     sha256_hex(gold_pdf_bytes) if gold_pdf_bytes is not None else None
                 ),
+                "input_file_sha256": (
+                    sha256_hex(input_file_bytes) if input_file_bytes is not None else None
+                ),
+                "redacted_file_uploaded": redacted_file_uploaded,
             },
         )
 
@@ -669,150 +1085,51 @@ class EvaluationApiService:
                     f"Duplicate sample_ref {metadata.sample_ref!r} in dataset",
                 )
 
-            batch_uuid: uuid.UUID | None = None
-            batch_sens: SensitivityLevel | None = None
-            input_obj_uuid: uuid.UUID | None = None
-            batch_doc_manifest: list[dict[str, Any]] = []
-
-            if metadata.batch_id is not None:
-                batch_uuid = _parse_uuid(metadata.batch_id, field_name="batch_id")
-                batch = session.get(UploadBatchModel, batch_uuid)
-                if batch is None:
-                    raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Batch not found")
-                if batch.status != "SEALED":
-                    raise ApdContractError(
-                        ErrorCode.EVAL_DATASET_INVALID,
-                        "Source batch must be SEALED before adding to evaluation dataset",
-                    )
-                batch_sens = SensitivityLevel(batch.sensitivity_level)
-                # Admins have no implicit read access to SENSITIVE company batches.
-                if (
-                    batch_sens == SensitivityLevel.SENSITIVE
-                    and batch.company_id is not None
-                    and batch.uploaded_by != subject.user_uuid
-                ):
-                    authorize_and_audit(
-                        session,
-                        container=self._auth,
-                        request_id=request_id,
-                        subject=subject,
-                        context=AccessContext(
-                            permission=Permission.COMPANY_DATA_READ,
-                            company_id=str(batch.company_id),
-                            batch_id=str(batch.id),
-                            uploaded_by=str(batch.uploaded_by),
-                            sensitivity_level=batch_sens,
-                            resource_id=str(batch.id),
-                        ),
-                        audit_action="EVAL_SAMPLE_SOURCE_READ",
-                        resource_type="UPLOAD_BATCH",
-                        resource_uuid=batch.id,
-                        company_uuid=batch.company_id,
-                        sensitivity_level=batch_sens,
-                    )
-                docs = session.execute(
-                    sa.select(DocumentModel, ObjectModel)
-                    .join(ObjectModel, DocumentModel.object_id == ObjectModel.id)
-                    .where(
-                        DocumentModel.batch_id == batch.id,
-                        DocumentModel.upload_status == "READY",
-                    )
-                    .order_by(DocumentModel.created_at.asc(), DocumentModel.id.asc())
-                ).all()
-                if not docs:
-                    raise ApdContractError(
-                        ErrorCode.EVAL_DATASET_INVALID,
-                        "Batch contains no READY documents",
-                    )
-                for doc, obj in docs:
-                    batch_doc_manifest.append(
-                        {
-                            "doc_id": str(doc.id),
-                            "object_id": str(obj.id),
-                            "version_id": obj.version_id,
-                            "sha256": bytes32_to_hex(obj.sha256),
-                            "media_type": obj.media_type,
-                            "sensitivity_level": obj.sensitivity_level,
-                        }
-                    )
-                if len(docs) == 1 and metadata.input_object_id is None:
-                    input_obj_uuid = docs[0][1].id
-
-            if metadata.input_object_id is not None:
-                input_obj_uuid = _parse_uuid(
-                    metadata.input_object_id, field_name="input_object_id"
-                )
-                in_obj = session.get(ObjectModel, input_obj_uuid)
-                if in_obj is None:
-                    raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Input object not found")
-                in_obj_sens = SensitivityLevel(in_obj.sensitivity_level)
-                in_obj_sha = bytes32_to_hex(in_obj.sha256)
-            elif input_obj_uuid is not None:
-                in_obj = session.get(ObjectModel, input_obj_uuid)
-                assert in_obj is not None
-                in_obj_sens = SensitivityLevel(in_obj.sensitivity_level)
-                in_obj_sha = bytes32_to_hex(in_obj.sha256)
-            else:
-                # Multi-document batch manifest will be uploaded below
-                in_obj_sens = (
-                    SensitivityLevel.SENSITIVE
-                    if any(
-                        d["sensitivity_level"] == SensitivityLevel.SENSITIVE.value
-                        for d in batch_doc_manifest
-                    )
-                    else SensitivityLevel.NON_SENSITIVE
-                )
-                in_obj_sha = ""
-
-            effective_sens = (
-                SensitivityLevel.SENSITIVE
-                if (
-                    batch_sens == SensitivityLevel.SENSITIVE
-                    or in_obj_sens == SensitivityLevel.SENSITIVE
-                    or any(
-                        d["sensitivity_level"] == SensitivityLevel.SENSITIVE.value
-                        for d in batch_doc_manifest
-                    )
-                )
-                else SensitivityLevel.NON_SENSITIVE
+            (
+                batch_uuid,
+                input_obj_uuid,
+                in_obj_sha,
+                batch_doc_manifest,
+                effective_sens,
+                tpl_uuid,
+                tpl_schema,
+                is_redacted,
+                uploaded_mt,
+            ) = self._validate_sample_inputs(
+                session,
+                request_id=request_id,
+                subject=subject,
+                ds_kind=EvalDatasetKind(ds.kind),
+                metadata=metadata,
+                gold_bytes=gold_bytes,
+                gold_pdf_bytes=gold_pdf_bytes,
+                input_file_bytes=input_file_bytes,
+                input_filename=input_filename,
+                input_media_type=input_media_type,
+                redacted_file_uploaded=redacted_file_uploaded,
+                require_gold_if_golden=True,
             )
-
-            # Never allow client tags to silently declare a SENSITIVE source as non-sensitive.
-            declared_tag_sens = metadata.tags.get("sensitivity_level")
-            if (
-                declared_tag_sens == SensitivityLevel.NON_SENSITIVE.value
-                and effective_sens == SensitivityLevel.SENSITIVE
-            ):
-                raise ApdContractError(
-                    ErrorCode.EVAL_DATASET_INVALID,
-                    "Sample cannot downgrade sensitivity below source batch/object",
-                )
-
-            tpl_uuid: uuid.UUID | None = None
-            tpl_schema = None
-            if metadata.template_id is not None:
-                tpl_uuid = _parse_uuid(metadata.template_id, field_name="template_id")
-                tpl_schema, _ = load_template_schema_and_source(
-                    session,
-                    self._container.object_store,
-                    tpl_uuid,
-                    LocalTemplateRegistry(self._container.object_store),
-                )
-
-            ds_kind = EvalDatasetKind(ds.kind)
-            if ds_kind == EvalDatasetKind.GOLDEN and gold_bytes is None and gold_pdf_bytes is None:
-                raise ApdContractError(
-                    ErrorCode.EVAL_DATASET_INVALID,
-                    "GOLDEN dataset sample requires gold JSON or gold_pdf attachment",
-                )
-
             idem_record_id = idem.record_id
 
-        # Phase 2: Parse gold / gold_pdf and store objects in MinIO outside DB transaction.
+        # Phase 2: Store uploaded input/gold assets in MinIO outside DB transaction.
         sample_uuid = uuid.uuid4()
         sample_id_str = str(sample_uuid)
 
-        if input_obj_uuid is None:
+        if input_file_bytes is not None:
+            assert uploaded_mt is not None
+            stored_in = _store_sample_asset(
+                self._container.object_store,
+                dataset_id=dataset_id,
+                sample_id=sample_id_str,
+                kind="input",
+                data=input_file_bytes,
+                media_type=uploaded_mt,
+                sensitivity_level=effective_sens,
+                purpose=ObjectPurpose.EVAL_INPUT,
+            )
+            input_obj_uuid = uuid.UUID(stored_in.object_id)
+            in_obj_sha = stored_in.sha256
+        elif input_obj_uuid is None:
             manifest_bytes = json.dumps(
                 {"documents": batch_doc_manifest},
                 sort_keys=True,
@@ -831,78 +1148,30 @@ class EvaluationApiService:
             input_obj_uuid = uuid.UUID(stored_in.object_id)
             in_obj_sha = stored_in.sha256
 
-        existing_gold: EvalGoldManifest | None = None
-        if gold_bytes is not None:
-            try:
-                parsed_gold = json.loads(gold_bytes.decode("utf-8"))
-                existing_gold = EvalGoldManifest.model_validate(parsed_gold)
-            except Exception as exc:
-                raise ApdContractError(
-                    ErrorCode.EVAL_DATASET_INVALID,
-                    f"Invalid gold JSON payload: {exc}",
-                ) from exc
+        gold_obj_uuid, gold_sha, has_gold_pdf, gold_pdf_sha = self._prepare_gold_assets(
+            dataset_id=dataset_id,
+            sample_id=sample_id_str,
+            effective_sens=effective_sens,
+            tpl_schema=tpl_schema,
+            gold_bytes=gold_bytes,
+            gold_pdf_bytes=gold_pdf_bytes,
+        )
 
-        gold_pdf_sha: str | None = None
-        gold_pdf_obj_id: str | None = None
-        paired_manifest: EvalGoldManifest | None
-        if gold_pdf_bytes is not None:
-            pdf_fields = extract_gold_pdf_field_values(gold_pdf_bytes)
-            stored_pdf = _store_sample_asset(
-                self._container.object_store,
-                dataset_id=dataset_id,
-                sample_id=sample_id_str,
-                kind="gold_pdf",
-                data=gold_pdf_bytes,
-                media_type="application/pdf",
-                sensitivity_level=effective_sens,
-                purpose=ObjectPurpose.EVAL_GOLD,
-            )
-            gold_pdf_obj_id = stored_pdf.object_id
-            gold_pdf_sha = stored_pdf.sha256
-            paired_manifest = pair_gold_pdf_with_template(pdf_fields, tpl_schema, existing_gold)
-            paired_manifest = paired_manifest.model_copy(
-                update={
-                    "gold_pdf_object_id": gold_pdf_obj_id,
-                    "gold_pdf_sha256": gold_pdf_sha,
-                }
-            )
-        else:
-            paired_manifest = existing_gold
-
-        gold_obj_uuid: uuid.UUID | None = None
-        gold_sha = ""
-        if paired_manifest is not None:
-            gold_manifest_bytes = paired_manifest.model_dump_json().encode("utf-8")
-            stored_gold = _store_sample_asset(
-                self._container.object_store,
-                dataset_id=dataset_id,
-                sample_id=sample_id_str,
-                kind="gold",
-                data=gold_manifest_bytes,
-                media_type="application/json",
-                sensitivity_level=effective_sens,
-                purpose=ObjectPurpose.EVAL_GOLD,
-            )
-            gold_obj_uuid = uuid.UUID(stored_gold.object_id)
-            gold_sha = stored_gold.sha256
-
-        sample_hash_hex = hashlib.sha256(
-            json.dumps(
-                {
-                    "sample_ref": metadata.sample_ref,
-                    "split": metadata.split.value,
-                    "input_sha256": in_obj_sha,
-                    "gold_sha256": gold_sha,
-                    "gold_pdf_sha256": gold_pdf_sha,
-                    "template_id": metadata.template_id,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        sample_hash_hex = _compute_sample_hash_hex(
+            sample_ref=metadata.sample_ref,
+            split=metadata.split,
+            in_obj_sha=in_obj_sha,
+            gold_sha=gold_sha,
+            gold_pdf_sha=gold_pdf_sha,
+            template_id=metadata.template_id,
+        )
 
         tags_to_store = dict(metadata.tags)
+        if is_redacted:
+            tags_to_store["redacted_copy"] = True
         tags_to_store["_author_id"] = str(subject.user_uuid)
+        if has_gold_pdf:
+            tags_to_store["_has_gold_pdf"] = True
 
         # Phase 3: Persist EvalSampleModel and complete idempotency.
         with session_scope(self._container.session_factory) as session:
@@ -934,13 +1203,16 @@ class EvaluationApiService:
             session.add(sample_row)
             session.flush()
 
+            _, _, _, release_status = _compute_sample_release_meta(tags_to_store, None)
             created = EvalSampleCreatedData(
                 sample_id=str(sample_row.id),
                 sample_ref=sample_row.sample_ref,
                 sample_hash=sample_hash_hex,
                 sensitivity_level=effective_sens,
                 has_gold=gold_obj_uuid is not None,
-                has_gold_pdf=gold_pdf_obj_id is not None,
+                has_gold_pdf=has_gold_pdf,
+                redacted_copy=is_redacted,
+                release_status=release_status,
             )
             self._audit.append(
                 session,
@@ -956,6 +1228,7 @@ class EvaluationApiService:
                     "split": metadata.split.value,
                     "has_gold": created.has_gold,
                     "has_gold_pdf": created.has_gold_pdf,
+                    "redacted_copy": is_redacted,
                 },
             )
             self._auth.idempotency_service.complete(
@@ -966,6 +1239,668 @@ class EvaluationApiService:
                 response_ref=created.model_dump(mode="json"),
             )
             return created
+
+    def update_sample(
+        self,
+        *,
+        request_id: uuid.UUID,
+        subject: AuthenticatedSubject,
+        dataset_id: str,
+        sample_id: str,
+        patch: PatchEvalSampleRequest,
+        gold_bytes: bytes | None = None,
+        gold_pdf_bytes: bytes | None = None,
+        input_file_bytes: bytes | None = None,
+        input_filename: str | None = None,
+        input_media_type: str | None = None,
+        redacted_file_uploaded: bool = False,
+        idempotency_key: str | None = None,
+        actual_path: str = "",
+    ) -> EvalSampleCreatedData:
+        """Update a DRAFT eval sample, optionally uploading redacted_file or tagging redacted."""
+        idem_key = self._auth.idempotency_service.require_key(idempotency_key)
+        ds_uuid = _parse_uuid(dataset_id, field_name="dataset_id")
+        sample_uuid = _parse_uuid(sample_id, field_name="sample_id")
+        req_digest = self._auth.idempotency_service.compute_request_digest(
+            payload=patch.model_dump(mode="json"),
+            extra={
+                "sample_id": str(sample_uuid),
+                "gold_sha256": sha256_hex(gold_bytes) if gold_bytes is not None else None,
+                "gold_pdf_sha256": (
+                    sha256_hex(gold_pdf_bytes) if gold_pdf_bytes is not None else None
+                ),
+                "input_file_sha256": (
+                    sha256_hex(input_file_bytes) if input_file_bytes is not None else None
+                ),
+                "redacted_file_uploaded": redacted_file_uploaded,
+            },
+        )
+
+        uploaded_mt: str | None = None
+        if input_file_bytes is not None:
+            uploaded_mt = _resolve_uploaded_input_media_type(
+                input_file_bytes, input_filename, input_media_type
+            )
+
+        with session_scope(self._container.session_factory) as session:
+            authorize_and_audit(
+                session,
+                container=self._auth,
+                request_id=request_id,
+                subject=subject,
+                context=AccessContext(permission=Permission.EVAL_MANAGE),
+                audit_action="EVAL_SAMPLE_UPDATE",
+                resource_type="EVAL_SAMPLE",
+                resource_uuid=sample_uuid,
+            )
+            idem = self._auth.idempotency_service.begin_or_replay(
+                session,
+                user_id=subject.user_uuid,
+                method="PATCH",
+                actual_path=actual_path,
+                idempotency_key=idem_key,
+                request_digest=req_digest,
+            )
+            if idem.outcome == "REPLAY":
+                return EvalSampleCreatedData.model_validate(idem.response_ref)
+
+            ds = session.execute(
+                sa.select(EvalDatasetModel)
+                .where(EvalDatasetModel.id == ds_uuid)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if ds is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Dataset not found")
+            if ds.status != EvalDatasetStatus.DRAFT.value:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Frozen dataset is immutable; cannot modify samples",
+                )
+
+            sample = session.execute(
+                sa.select(EvalSampleModel)
+                .where(
+                    EvalSampleModel.id == sample_uuid,
+                    EvalSampleModel.dataset_id == ds_uuid,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if sample is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Sample not found")
+
+            new_sample_ref = patch.sample_ref if patch.sample_ref is not None else sample.sample_ref
+            if new_sample_ref != sample.sample_ref:
+                dup = session.execute(
+                    sa.select(EvalSampleModel.id).where(
+                        EvalSampleModel.dataset_id == ds_uuid,
+                        EvalSampleModel.sample_ref == new_sample_ref,
+                        EvalSampleModel.id != sample.id,
+                    )
+                ).scalar_one_or_none()
+                if dup is not None:
+                    raise ApdContractError(
+                        ErrorCode.TASK_STATE_CONFLICT,
+                        f"Duplicate sample_ref {new_sample_ref!r} in dataset",
+                    )
+
+            merged_tags = dict(sample.tags or {})
+            if patch.tags is not None:
+                for k, v in patch.tags.items():
+                    if not k.startswith("_"):
+                        merged_tags[k] = v
+
+            is_redacted = _resolve_redacted_flag(
+                explicit_flag=patch.redacted_copy,
+                tags=merged_tags,
+                redacted_file_uploaded=redacted_file_uploaded,
+            )
+
+            existing_sens = SensitivityLevel(sample.sensitivity_level)
+            if input_file_bytes is not None:
+                declared_tag_sens = merged_tags.get("sensitivity_level")
+                if is_redacted and declared_tag_sens == SensitivityLevel.SENSITIVE.value:
+                    raise ApdContractError(
+                        ErrorCode.EVAL_DATASET_INVALID,
+                        "redacted_copy sample cannot carry sensitivity_level=SENSITIVE",
+                    )
+                effective_sens = (
+                    SensitivityLevel.SENSITIVE
+                    if (
+                        not is_redacted
+                        and declared_tag_sens == SensitivityLevel.SENSITIVE.value
+                    )
+                    else SensitivityLevel.NON_SENSITIVE
+                )
+            else:
+                effective_sens = existing_sens
+                if is_redacted and effective_sens == SensitivityLevel.SENSITIVE:
+                    raise ApdContractError(
+                        ErrorCode.EVAL_DATASET_INVALID,
+                        "Cannot mark a SENSITIVE sample as redacted_copy "
+                        "without uploading a redacted_file",
+                    )
+
+            new_tpl_uuid = sample.template_id
+            tpl_schema = None
+            if patch.template_id is not None:
+                new_tpl_uuid = _parse_uuid(patch.template_id, field_name="template_id")
+            if new_tpl_uuid is not None:
+                tpl_schema, _ = load_template_schema_and_source(
+                    session,
+                    self._container.object_store,
+                    new_tpl_uuid,
+                    LocalTemplateRegistry(self._container.object_store),
+                )
+
+            existing_in_obj = session.get(ObjectModel, sample.input_object_id)
+            in_obj_sha = bytes32_to_hex(existing_in_obj.sha256) if existing_in_obj else ""
+            existing_gold_obj = (
+                session.get(ObjectModel, sample.gold_object_id)
+                if sample.gold_object_id is not None
+                else None
+            )
+            existing_gold_sha = (
+                bytes32_to_hex(existing_gold_obj.sha256) if existing_gold_obj else ""
+            )
+            idem_record_id = idem.record_id
+            existing_has_gold_pdf = bool(merged_tags.get("_has_gold_pdf"))
+            new_split = patch.split if patch.split is not None else EvalSplit(sample.split)
+
+        new_input_obj_uuid: uuid.UUID | None = None
+        if input_file_bytes is not None:
+            assert uploaded_mt is not None
+            stored_in = _store_sample_asset(
+                self._container.object_store,
+                dataset_id=dataset_id,
+                sample_id=sample_id,
+                kind="input",
+                data=input_file_bytes,
+                media_type=uploaded_mt,
+                sensitivity_level=effective_sens,
+                purpose=ObjectPurpose.EVAL_INPUT,
+            )
+            new_input_obj_uuid = uuid.UUID(stored_in.object_id)
+            in_obj_sha = stored_in.sha256
+
+        new_gold_obj_uuid, gold_sha, uploaded_gold_pdf, gold_pdf_sha = self._prepare_gold_assets(
+            dataset_id=dataset_id,
+            sample_id=sample_id,
+            effective_sens=effective_sens,
+            tpl_schema=tpl_schema,
+            gold_bytes=gold_bytes,
+            gold_pdf_bytes=gold_pdf_bytes,
+            existing_gold_sha=existing_gold_sha,
+        )
+        has_gold_pdf = uploaded_gold_pdf or existing_has_gold_pdf
+
+        if is_redacted:
+            merged_tags["redacted_copy"] = True
+        else:
+            merged_tags.pop("redacted_copy", None)
+        merged_tags.pop("release_decision", None)
+        merged_tags["_author_id"] = str(subject.user_uuid)
+        if has_gold_pdf:
+            merged_tags["_has_gold_pdf"] = True
+
+        with session_scope(self._container.session_factory) as session:
+            ds_locked = session.execute(
+                sa.select(EvalDatasetModel)
+                .where(EvalDatasetModel.id == ds_uuid)
+                .with_for_update()
+            ).scalar_one()
+            if ds_locked.status != EvalDatasetStatus.DRAFT.value:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Dataset was frozen concurrently",
+                )
+            sample = session.execute(
+                sa.select(EvalSampleModel)
+                .where(
+                    EvalSampleModel.id == sample_uuid,
+                    EvalSampleModel.dataset_id == ds_uuid,
+                )
+                .with_for_update()
+            ).scalar_one()
+
+            sample.sample_ref = new_sample_ref
+            sample.split = new_split.value
+            sample.template_id = new_tpl_uuid
+            sample.sensitivity_level = effective_sens.value
+            if new_input_obj_uuid is not None:
+                sample.input_object_id = new_input_obj_uuid
+            if new_gold_obj_uuid is not None:
+                sample.gold_object_id = new_gold_obj_uuid
+            sample.release_audit_id = None
+            sample.tags = merged_tags
+            new_hash_hex = _compute_sample_hash_hex(
+                sample_ref=sample.sample_ref,
+                split=new_split,
+                in_obj_sha=in_obj_sha,
+                gold_sha=gold_sha,
+                gold_pdf_sha=gold_pdf_sha,
+                template_id=str(new_tpl_uuid) if new_tpl_uuid else None,
+            )
+            sample.sample_hash = hex_to_bytes32(new_hash_hex)
+            session.flush()
+
+            _, _, _, release_status = _compute_sample_release_meta(merged_tags, None)
+            updated = EvalSampleCreatedData(
+                sample_id=str(sample.id),
+                sample_ref=sample.sample_ref,
+                sample_hash=new_hash_hex,
+                sensitivity_level=effective_sens,
+                has_gold=sample.gold_object_id is not None,
+                has_gold_pdf=has_gold_pdf,
+                redacted_copy=is_redacted,
+                release_status=release_status,
+            )
+            self._audit.append(
+                session,
+                request_id=request_id,
+                actor_id=subject.user_uuid,
+                action="EVAL_SAMPLE_UPDATED",
+                resource_type="EVAL_SAMPLE",
+                resource_id=sample.id,
+                sensitivity_level=effective_sens.value,
+                decision="ALLOW",
+                context={
+                    "dataset_id": dataset_id,
+                    "redacted_copy": is_redacted,
+                    "has_gold_pdf": has_gold_pdf,
+                },
+            )
+            self._auth.idempotency_service.complete(
+                session,
+                record_id=idem_record_id,
+                resource_id=sample.id,
+                response_status=200,
+                response_ref=updated.model_dump(mode="json"),
+            )
+            return updated
+
+    def replace_sample(
+        self,
+        *,
+        request_id: uuid.UUID,
+        subject: AuthenticatedSubject,
+        dataset_id: str,
+        sample_id: str,
+        metadata: EvalSampleMetadataRequest,
+        gold_bytes: bytes | None,
+        gold_pdf_bytes: bytes | None,
+        input_file_bytes: bytes | None = None,
+        input_filename: str | None = None,
+        input_media_type: str | None = None,
+        redacted_file_uploaded: bool = False,
+        idempotency_key: str | None = None,
+        actual_path: str = "",
+    ) -> EvalSampleCreatedData:
+        """Replace a DRAFT sample (including REJECTed samples) with new payload/redacted file."""
+        idem_key = self._auth.idempotency_service.require_key(idempotency_key)
+        ds_uuid = _parse_uuid(dataset_id, field_name="dataset_id")
+        sample_uuid = _parse_uuid(sample_id, field_name="sample_id")
+        req_digest = self._auth.idempotency_service.compute_request_digest(
+            payload=metadata.model_dump(mode="json"),
+            extra={
+                "sample_id": str(sample_uuid),
+                "gold_sha256": sha256_hex(gold_bytes) if gold_bytes is not None else None,
+                "gold_pdf_sha256": (
+                    sha256_hex(gold_pdf_bytes) if gold_pdf_bytes is not None else None
+                ),
+                "input_file_sha256": (
+                    sha256_hex(input_file_bytes) if input_file_bytes is not None else None
+                ),
+                "redacted_file_uploaded": redacted_file_uploaded,
+            },
+        )
+
+        with session_scope(self._container.session_factory) as session:
+            authorize_and_audit(
+                session,
+                container=self._auth,
+                request_id=request_id,
+                subject=subject,
+                context=AccessContext(permission=Permission.EVAL_MANAGE),
+                audit_action="EVAL_SAMPLE_REPLACE",
+                resource_type="EVAL_SAMPLE",
+                resource_uuid=sample_uuid,
+            )
+            idem = self._auth.idempotency_service.begin_or_replay(
+                session,
+                user_id=subject.user_uuid,
+                method="PUT",
+                actual_path=actual_path,
+                idempotency_key=idem_key,
+                request_digest=req_digest,
+            )
+            if idem.outcome == "REPLAY":
+                return EvalSampleCreatedData.model_validate(idem.response_ref)
+
+            ds = session.execute(
+                sa.select(EvalDatasetModel)
+                .where(EvalDatasetModel.id == ds_uuid)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if ds is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Dataset not found")
+            if ds.status != EvalDatasetStatus.DRAFT.value:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Frozen dataset is immutable; cannot replace samples",
+                )
+
+            sample = session.execute(
+                sa.select(EvalSampleModel)
+                .where(
+                    EvalSampleModel.id == sample_uuid,
+                    EvalSampleModel.dataset_id == ds_uuid,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if sample is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Sample not found")
+
+            dup = session.execute(
+                sa.select(EvalSampleModel.id).where(
+                    EvalSampleModel.dataset_id == ds_uuid,
+                    EvalSampleModel.sample_ref == metadata.sample_ref,
+                    EvalSampleModel.id != sample.id,
+                )
+            ).scalar_one_or_none()
+            if dup is not None:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    f"Duplicate sample_ref {metadata.sample_ref!r} in dataset",
+                )
+
+            effective_metadata = metadata
+            if (
+                metadata.batch_id is None
+                and metadata.input_object_id is None
+                and input_file_bytes is None
+            ):
+                effective_metadata = metadata.model_copy(
+                    update={"input_object_id": str(sample.input_object_id)}
+                )
+
+            (
+                batch_uuid,
+                input_obj_uuid,
+                in_obj_sha,
+                batch_doc_manifest,
+                effective_sens,
+                tpl_uuid,
+                tpl_schema,
+                is_redacted,
+                uploaded_mt,
+            ) = self._validate_sample_inputs(
+                session,
+                request_id=request_id,
+                subject=subject,
+                ds_kind=EvalDatasetKind(ds.kind),
+                metadata=effective_metadata,
+                gold_bytes=gold_bytes,
+                gold_pdf_bytes=gold_pdf_bytes,
+                input_file_bytes=input_file_bytes,
+                input_filename=input_filename,
+                input_media_type=input_media_type,
+                redacted_file_uploaded=redacted_file_uploaded,
+                require_gold_if_golden=False,
+            )
+            if (
+                EvalDatasetKind(ds.kind) == EvalDatasetKind.GOLDEN
+                and gold_bytes is None
+                and gold_pdf_bytes is None
+                and sample.gold_object_id is None
+            ):
+                raise ApdContractError(
+                    ErrorCode.EVAL_DATASET_INVALID,
+                    "GOLDEN dataset sample requires gold JSON or gold_pdf attachment",
+                )
+
+            existing_gold_sha = ""
+            if gold_bytes is None and gold_pdf_bytes is None and sample.gold_object_id is not None:
+                existing_gold_obj = session.get(ObjectModel, sample.gold_object_id)
+                if existing_gold_obj is not None:
+                    existing_gold_sha = bytes32_to_hex(existing_gold_obj.sha256)
+            existing_has_gold_pdf = bool((sample.tags or {}).get("_has_gold_pdf"))
+            idem_record_id = idem.record_id
+
+        if input_file_bytes is not None:
+            assert uploaded_mt is not None
+            stored_in = _store_sample_asset(
+                self._container.object_store,
+                dataset_id=dataset_id,
+                sample_id=sample_id,
+                kind="input",
+                data=input_file_bytes,
+                media_type=uploaded_mt,
+                sensitivity_level=effective_sens,
+                purpose=ObjectPurpose.EVAL_INPUT,
+            )
+            input_obj_uuid = uuid.UUID(stored_in.object_id)
+            in_obj_sha = stored_in.sha256
+        elif input_obj_uuid is None:
+            manifest_bytes = json.dumps(
+                {"documents": batch_doc_manifest},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            stored_in = _store_sample_asset(
+                self._container.object_store,
+                dataset_id=dataset_id,
+                sample_id=sample_id,
+                kind="input",
+                data=manifest_bytes,
+                media_type="application/json",
+                sensitivity_level=effective_sens,
+                purpose=ObjectPurpose.EVAL_INPUT,
+            )
+            input_obj_uuid = uuid.UUID(stored_in.object_id)
+            in_obj_sha = stored_in.sha256
+
+        gold_obj_uuid, gold_sha, uploaded_gold_pdf, gold_pdf_sha = self._prepare_gold_assets(
+            dataset_id=dataset_id,
+            sample_id=sample_id,
+            effective_sens=effective_sens,
+            tpl_schema=tpl_schema,
+            gold_bytes=gold_bytes,
+            gold_pdf_bytes=gold_pdf_bytes,
+            existing_gold_sha=existing_gold_sha,
+        )
+        has_gold_pdf = (
+            uploaded_gold_pdf
+            if (gold_bytes is not None or gold_pdf_bytes is not None)
+            else existing_has_gold_pdf
+        )
+
+        tags_to_store = {k: v for k, v in metadata.tags.items() if not k.startswith("_")}
+        tags_to_store.pop("release_decision", None)
+        if is_redacted:
+            tags_to_store["redacted_copy"] = True
+        tags_to_store["_author_id"] = str(subject.user_uuid)
+        if has_gold_pdf:
+            tags_to_store["_has_gold_pdf"] = True
+
+        sample_hash_hex = _compute_sample_hash_hex(
+            sample_ref=metadata.sample_ref,
+            split=metadata.split,
+            in_obj_sha=in_obj_sha,
+            gold_sha=gold_sha,
+            gold_pdf_sha=gold_pdf_sha,
+            template_id=metadata.template_id,
+        )
+
+        with session_scope(self._container.session_factory) as session:
+            ds_locked = session.execute(
+                sa.select(EvalDatasetModel)
+                .where(EvalDatasetModel.id == ds_uuid)
+                .with_for_update()
+            ).scalar_one()
+            if ds_locked.status != EvalDatasetStatus.DRAFT.value:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Dataset was frozen concurrently",
+                )
+            sample = session.execute(
+                sa.select(EvalSampleModel)
+                .where(
+                    EvalSampleModel.id == sample_uuid,
+                    EvalSampleModel.dataset_id == ds_uuid,
+                )
+                .with_for_update()
+            ).scalar_one()
+            assert input_obj_uuid is not None
+            sample.sample_ref = metadata.sample_ref
+            sample.sensitivity_level = effective_sens.value
+            sample.split = metadata.split.value
+            sample.input_object_id = input_obj_uuid
+            if gold_obj_uuid is not None:
+                sample.gold_object_id = gold_obj_uuid
+            sample.template_id = tpl_uuid
+            sample.batch_id = batch_uuid
+            sample.release_audit_id = None
+            sample.tags = tags_to_store
+            sample.sample_hash = hex_to_bytes32(sample_hash_hex)
+            session.flush()
+
+            _, _, _, release_status = _compute_sample_release_meta(tags_to_store, None)
+            replaced = EvalSampleCreatedData(
+                sample_id=str(sample.id),
+                sample_ref=sample.sample_ref,
+                sample_hash=sample_hash_hex,
+                sensitivity_level=effective_sens,
+                has_gold=sample.gold_object_id is not None,
+                has_gold_pdf=has_gold_pdf,
+                redacted_copy=is_redacted,
+                release_status=release_status,
+            )
+            self._audit.append(
+                session,
+                request_id=request_id,
+                actor_id=subject.user_uuid,
+                action="EVAL_SAMPLE_REPLACED",
+                resource_type="EVAL_SAMPLE",
+                resource_id=sample.id,
+                sensitivity_level=effective_sens.value,
+                decision="ALLOW",
+                context={
+                    "dataset_id": dataset_id,
+                    "split": metadata.split.value,
+                    "has_gold": replaced.has_gold,
+                    "has_gold_pdf": replaced.has_gold_pdf,
+                    "redacted_copy": is_redacted,
+                },
+            )
+            self._auth.idempotency_service.complete(
+                session,
+                record_id=idem_record_id,
+                resource_id=sample.id,
+                response_status=200,
+                response_ref=replaced.model_dump(mode="json"),
+            )
+            return replaced
+
+    def delete_sample(
+        self,
+        *,
+        request_id: uuid.UUID,
+        subject: AuthenticatedSubject,
+        dataset_id: str,
+        sample_id: str,
+        idempotency_key: str | None,
+        actual_path: str,
+    ) -> DeleteEvalSampleData:
+        """Delete a sample (including REJECTed samples) from a DRAFT evaluation dataset."""
+        idem_key = self._auth.idempotency_service.require_key(idempotency_key)
+        ds_uuid = _parse_uuid(dataset_id, field_name="dataset_id")
+        sample_uuid = _parse_uuid(sample_id, field_name="sample_id")
+        req_digest = self._auth.idempotency_service.compute_request_digest(
+            payload={"dataset_id": str(ds_uuid), "sample_id": str(sample_uuid)}
+        )
+
+        with session_scope(self._container.session_factory) as session:
+            authorize_and_audit(
+                session,
+                container=self._auth,
+                request_id=request_id,
+                subject=subject,
+                context=AccessContext(permission=Permission.EVAL_MANAGE),
+                audit_action="EVAL_SAMPLE_DELETE",
+                resource_type="EVAL_SAMPLE",
+                resource_uuid=sample_uuid,
+            )
+            idem = self._auth.idempotency_service.begin_or_replay(
+                session,
+                user_id=subject.user_uuid,
+                method="DELETE",
+                actual_path=actual_path,
+                idempotency_key=idem_key,
+                request_digest=req_digest,
+            )
+            if idem.outcome == "REPLAY":
+                return DeleteEvalSampleData.model_validate(idem.response_ref)
+
+            ds = session.execute(
+                sa.select(EvalDatasetModel)
+                .where(EvalDatasetModel.id == ds_uuid)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if ds is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Dataset not found")
+            if ds.status != EvalDatasetStatus.DRAFT.value:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Frozen dataset is immutable; cannot delete samples",
+                )
+
+            sample = session.execute(
+                sa.select(EvalSampleModel)
+                .where(
+                    EvalSampleModel.id == sample_uuid,
+                    EvalSampleModel.dataset_id == ds_uuid,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if sample is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Sample not found")
+
+            prev_decision = (sample.tags or {}).get("release_decision")
+            prev_decision_str = str(prev_decision) if isinstance(prev_decision, str) else None
+            sens = sample.sensitivity_level
+            sample_ref = sample.sample_ref
+            session.delete(sample)
+            session.flush()
+
+            out = DeleteEvalSampleData(
+                deleted=True,
+                sample_id=str(sample_uuid),
+                dataset_id=str(ds_uuid),
+                previous_release_decision=prev_decision_str,
+            )
+            self._audit.append(
+                session,
+                request_id=request_id,
+                actor_id=subject.user_uuid,
+                action="EVAL_SAMPLE_REMOVED",
+                resource_type="EVAL_SAMPLE",
+                resource_id=sample_uuid,
+                sensitivity_level=sens,
+                decision="ALLOW",
+                context={
+                    "dataset_id": dataset_id,
+                    "sample_ref": sample_ref,
+                    "previous_release_decision": prev_decision_str,
+                },
+            )
+            self._auth.idempotency_service.complete(
+                session,
+                record_id=idem.record_id,
+                resource_id=sample_uuid,
+                response_status=200,
+                response_ref=out.model_dump(mode="json"),
+            )
+            return out
 
     # ------------------------------------------------------------------
     # §5.1.4 GET /eval/datasets/{dataset_id}/samples
@@ -1073,22 +2008,30 @@ class EvaluationApiService:
             page_rows = rows[:limit]
 
             # Never expose gold answers in sample listings.
-            items = [
-                EvalSampleListItem(
-                    sample_id=str(r.id),
-                    sample_ref=r.sample_ref,
-                    sensitivity_level=SensitivityLevel(r.sensitivity_level),
-                    split=EvalSplit(r.split),
-                    template_id=str(r.template_id) if r.template_id else None,
-                    batch_id=str(r.batch_id) if r.batch_id else None,
-                    release_audit_id=str(r.release_audit_id) if r.release_audit_id else None,
-                    tags={k: v for k, v in (r.tags or {}).items() if not k.startswith("_")},
-                    has_gold=r.gold_object_id is not None,
-                    sample_hash=bytes32_to_hex(r.sample_hash),
-                    created_at=r.created_at,
-                ).model_dump(mode="json")
-                for r in page_rows
-            ]
+            items: list[dict[str, Any]] = []
+            for r in page_rows:
+                has_gold_pdf, redacted_copy, rel_dec, rel_status = _compute_sample_release_meta(
+                    r.tags, r.release_audit_id
+                )
+                items.append(
+                    EvalSampleListItem(
+                        sample_id=str(r.id),
+                        sample_ref=r.sample_ref,
+                        sensitivity_level=SensitivityLevel(r.sensitivity_level),
+                        split=EvalSplit(r.split),
+                        template_id=str(r.template_id) if r.template_id else None,
+                        batch_id=str(r.batch_id) if r.batch_id else None,
+                        release_audit_id=str(r.release_audit_id) if r.release_audit_id else None,
+                        tags=_public_sample_tags(r.tags),
+                        has_gold=r.gold_object_id is not None,
+                        has_gold_pdf=has_gold_pdf,
+                        redacted_copy=redacted_copy,
+                        release_decision=rel_dec,
+                        release_status=rel_status,
+                        sample_hash=bytes32_to_hex(r.sample_hash),
+                        created_at=r.created_at,
+                    ).model_dump(mode="json")
+                )
 
             next_cursor: str | None = None
             if has_more and page_rows:
@@ -1108,6 +2051,132 @@ class EvaluationApiService:
                     last_values=[last_val, str(last_row.id)],
                 )
             return items, {"next_cursor": next_cursor, "has_more": has_more, "limit": limit}
+
+    # ------------------------------------------------------------------
+    # §5.1.4b GET /eval/release-queue
+    # ------------------------------------------------------------------
+
+    def list_release_queue(
+        self,
+        *,
+        request_id: uuid.UUID,
+        subject: AuthenticatedSubject,
+        dataset_id: str | None = None,
+        status: str | None = None,
+        sort: str | None = None,
+        cursor: str | None = None,
+        limit: int = 20,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """List redacted_copy samples requiring or having release review decisions for REVIEWER."""
+        ds_uuid: uuid.UUID | None = None
+        if dataset_id is not None:
+            ds_uuid = _parse_uuid(dataset_id, field_name="dataset_id")
+        norm_status: str | None = None
+        if status is not None:
+            norm_status = status.strip().upper()
+            if norm_status not in {"PENDING", "APPROVED", "REJECTED", "ALL"}:
+                raise ApdContractError(
+                    ErrorCode.REQ_INVALID,
+                    f"Invalid release queue status {status!r}",
+                )
+            if norm_status == "ALL":
+                norm_status = None
+
+        with session_scope(self._container.session_factory) as session:
+            authorize_and_audit(
+                session,
+                container=self._auth,
+                request_id=request_id,
+                subject=subject,
+                context=AccessContext(permission=Permission.REDACTED_COPY_REVIEW),
+                audit_action="EVAL_RELEASE_QUEUE_LIST",
+                resource_type="EVAL_DATASET",
+                resource_uuid=ds_uuid,
+            )
+            if ds_uuid is not None and session.get(EvalDatasetModel, ds_uuid) is None:
+                raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Dataset not found")
+
+            stmt = sa.select(EvalSampleModel, EvalDatasetModel).join(
+                EvalDatasetModel, EvalSampleModel.dataset_id == EvalDatasetModel.id
+            )
+            if ds_uuid is not None:
+                stmt = stmt.where(EvalSampleModel.dataset_id == ds_uuid)
+
+            rows = list(session.execute(stmt).all())
+            queue_items: list[dict[str, Any]] = []
+            for s_row, d_row in rows:
+                tags = dict(s_row.tags or {})
+                has_gold_pdf, redacted_copy, rel_dec, rel_status = _compute_sample_release_meta(
+                    tags, s_row.release_audit_id
+                )
+                if not redacted_copy:
+                    continue
+                if norm_status is not None and rel_status != norm_status:
+                    continue
+
+                author_id: str | None = tags.get("_author_id")
+                if author_id is None and s_row.batch_id is not None:
+                    batch = session.get(UploadBatchModel, s_row.batch_id)
+                    if batch is not None:
+                        author_id = str(batch.uploaded_by)
+                if author_id is None:
+                    author_id = str(d_row.created_by)
+
+                can_review = (
+                    d_row.status == EvalDatasetStatus.DRAFT.value
+                    and authorize(
+                        subject.actor,
+                        AccessContext(
+                            permission=Permission.REDACTED_COPY_REVIEW,
+                            resource_author_id=author_id,
+                            resource_id=str(s_row.id),
+                        ),
+                    ).allowed
+                )
+                queue_items.append(
+                    EvalReleaseQueueItem(
+                        dataset_id=str(d_row.id),
+                        dataset_key=d_row.dataset_key,
+                        dataset_version_no=d_row.version_no,
+                        dataset_status=EvalDatasetStatus(d_row.status),
+                        sample_id=str(s_row.id),
+                        sample_ref=s_row.sample_ref,
+                        sensitivity_level=SensitivityLevel(s_row.sensitivity_level),
+                        split=EvalSplit(s_row.split),
+                        template_id=str(s_row.template_id) if s_row.template_id else None,
+                        batch_id=str(s_row.batch_id) if s_row.batch_id else None,
+                        release_audit_id=(
+                            str(s_row.release_audit_id) if s_row.release_audit_id else None
+                        ),
+                        tags=_public_sample_tags(tags),
+                        has_gold=s_row.gold_object_id is not None,
+                        has_gold_pdf=has_gold_pdf,
+                        redacted_copy=True,
+                        release_decision=rel_dec,
+                        release_status=rel_status,
+                        can_review=can_review,
+                        sample_hash=bytes32_to_hex(s_row.sample_hash),
+                        created_at=s_row.created_at,
+                    ).model_dump(mode="json")
+                )
+
+            def _extract_queue_key(item: dict[str, Any], field: str) -> tuple[Any, Any]:
+                return item.get(field), item.get("sample_id")
+
+            return _paginate_memory_items(
+                items=queue_items,
+                path="/eval/release-queue",
+                sort_param=sort,
+                cursor=cursor,
+                limit=limit,
+                filters={
+                    "dataset_id": str(ds_uuid) if ds_uuid else None,
+                    "status": norm_status,
+                },
+                hmac_key=self._container.storage_settings.hmac_key,
+                subject=subject,
+                key_extractor=_extract_queue_key,
+            )
 
     # ------------------------------------------------------------------
     # §5.1.5 POST /eval/datasets/{dataset_id}/samples/{sample_id}/release

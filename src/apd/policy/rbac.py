@@ -53,6 +53,8 @@ ROLE_PERMISSIONS: dict[RoleCode, frozenset[Permission]] = {
             Permission.FILL_TRIGGER,
             Permission.FILL_APPLY_DEFAULTS,
             Permission.COMPANY_DATA_READ,
+            Permission.COMPANY_RESOLVE,
+            Permission.PROFILE_CORRECT,
             Permission.TEMPLATE_LIST_PUBLISHED,
         }
     ),
@@ -61,6 +63,8 @@ ROLE_PERMISSIONS: dict[RoleCode, frozenset[Permission]] = {
             Permission.COMPANY_DATA_READ,
             Permission.COMPANY_RESOLVE,
             Permission.PROFILE_CORRECT,
+            Permission.FILL_TRIGGER,
+            Permission.FILL_APPLY_DEFAULTS,
             Permission.REDACTED_COPY_REVIEW,
             Permission.FEEDBACK_REVIEW,
             Permission.TEMPLATE_LIST_PUBLISHED,
@@ -118,6 +122,10 @@ class RoleGrant(ContractModel):
 
     @model_validator(mode="after")
     def _validate_extra_permissions_within_role(self) -> RoleGrant:
+        if self.role == RoleCode.ADMIN and self.company_id is not None:
+            raise ValueError(
+                "ADMIN role can only be granted at organization scope (company_id must be null)"
+            )
         allowed_extra = ROLE_EXTRA_PERMISSIONS[self.role]
         disallowed = self.permissions - allowed_extra
         if disallowed:
@@ -176,8 +184,14 @@ def _grant_has_permission(grant: RoleGrant, perm: Permission) -> bool:
 
 
 def _grant_covers_company(grant: RoleGrant, company_id: OpaqueId) -> bool:
-    # Admin has no implicit business company read/write unless explicitly scoped,
-    # and company-scoped operations require matching company_id.
+    # Admin has no implicit business company read/write.
+    # Org-level OPERATOR/REVIEWER (company_id=None without batch-only scope) covers all companies.
+    if (
+        grant.role in {RoleCode.OPERATOR, RoleCode.REVIEWER}
+        and grant.company_id is None
+        and not grant.batch_ids
+    ):
+        return True
     return grant.company_id == company_id
 
 
@@ -355,7 +369,8 @@ def authorize(actor: ActorPrincipal, ctx: AccessContext) -> PolicyDecision:
             reviewer_batch_grants = [
                 g
                 for g in capable_grants
-                if g.role == RoleCode.REVIEWER and ctx.batch_id in g.batch_ids
+                if g.role == RoleCode.REVIEWER
+                and ((g.company_id is None and not g.batch_ids) or ctx.batch_id in g.batch_ids)
             ]
             if reviewer_batch_grants:
                 return PolicyDecision(

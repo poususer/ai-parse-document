@@ -69,6 +69,7 @@ from apd.filling.runner import (
     load_rule_snapshot,
 )
 from apd.filling.schemas import (
+    ApplicationInputItem,
     ApplyDefaultsRequest,
     ApplyDefaultsResponse,
     CompanyProfileResponse,
@@ -88,6 +89,8 @@ from apd.filling.schemas import (
     PreviewPageDimension,
     ProfileFieldItem,
     ProfileVersionListItem,
+    UpdateFillApplicationRequest,
+    UpdateFillApplicationResponse,
 )
 from apd.ingest.runner import is_download_binding_valid
 from apd.pdf.preview import (
@@ -117,6 +120,7 @@ from apd.storage import (
 from apd.storage.models import (
     AuditLogModel,
     CompanyModel,
+    CompanyPersonModel,
     CompanyProfileFieldModel,
     CompanyProfileVersionModel,
     DocumentModel,
@@ -947,6 +951,226 @@ class FillingService:
         )
 
     # ------------------------------------------------------------------
+    # 2b. PATCH /fill-tasks/{task_id}/application
+    # ------------------------------------------------------------------
+
+    def update_fill_application(
+        self,
+        *,
+        subject: AuthenticatedSubject,
+        request_id: uuid.UUID,
+        task_id: str,
+        idempotency_key: str | None,
+        payload: UpdateFillApplicationRequest,
+    ) -> FillingServiceResult[UpdateFillApplicationResponse]:
+        """Update task-level application.* entries and enqueue a regenerated FILL task."""
+        source_uuid = _parse_uuid(task_id, field_name="task_id")
+        idem_key = self._idempotency.require_key(idempotency_key)
+        req_digest = self._idempotency.compute_request_digest(
+            payload={"task_id": str(source_uuid), **payload.model_dump(mode="json")}
+        )
+        route_path = f"/api/v1/fill-tasks/{source_uuid}/application"
+        new_task_uuid = uuid.uuid4()
+        now = datetime.now(UTC)
+
+        with session_scope(self._session_factory) as session:
+            src_task, src_fill, batch = self._authorize_fill_task_read(
+                session,
+                subject=subject,
+                request_id=request_id,
+                task_uuid=source_uuid,
+                permission=Permission.FILL_TRIGGER,
+                audit_action="FILL_APPLICATION_UPDATED",
+            )
+
+            lookup = self._idempotency.begin_or_replay(
+                session,
+                user_id=subject.user_uuid,
+                method="PATCH",
+                actual_path=route_path,
+                idempotency_key=idem_key,
+                request_digest=req_digest,
+            )
+            if lookup.outcome == "REPLAY":
+                ref = lookup.response_ref or {}
+                replay_data = UpdateFillApplicationResponse.model_validate(ref)
+                return FillingServiceResult(
+                    data=replay_data,
+                    status_code=lookup.response_status or 202,
+                    code="ACCEPTED",
+                    message="已受理",
+                    location=f"/api/v1/tasks/{replay_data.task_id}",
+                )
+
+            if batch.status != "SEALED":
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Source batch must be SEALED before regenerating fill task",
+                )
+            if src_task.status not in (
+                TaskStatus.SUCCEEDED.value,
+                TaskStatus.PARTIAL_SUCCESS.value,
+            ):
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Source fill task must be SUCCEEDED or PARTIAL_SUCCESS",
+                )
+
+            tpl_row, _, schema = load_template_schema_from_db(session, src_fill.template_id)
+            if tpl_row.status != TemplateStatus.PUBLISHED.value:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    "Template is no longer PUBLISHED",
+                )
+
+            raw_ctx = dict(src_fill.task_context or {})
+            existing_app, existing_adhoc = decrypt_task_context_payload(
+                self._settings.encryption_key, raw_ctx
+            )
+            raw_ir_refs = (src_task.snapshot or {}).get("ir_refs") or raw_ctx.get("ir_refs") or []
+            frozen_ir_refs = [IRRef.model_validate(item) for item in raw_ir_refs]
+            if not frozen_ir_refs:
+                frozen_ir_refs = load_batch_latest_ir_refs(session, batch.id)
+
+            new_app_entries = self._validate_application_entries(
+                payload.application, frozen_ir_refs
+            )
+            merged_app = {**existing_app, **new_app_entries}
+
+            resolved_company_uuid = batch.company_id or src_task.company_id
+            base_ver_uuid = src_fill.base_profile_version_id
+            if payload.use_latest_profile and resolved_company_uuid is not None:
+                comp = session.get(CompanyModel, resolved_company_uuid)
+                if comp is not None and comp.active_profile_version_id is not None:
+                    base_ver_uuid = comp.active_profile_version_id
+
+            encrypted_payload = encrypt_task_context_payload(
+                self._settings.encryption_key,
+                application={k: v.model_dump(mode="json") for k, v in merged_app.items()},
+                ad_hoc={k: v.model_dump(mode="json") for k, v in existing_adhoc.items()},
+            )
+            resolution_dict = dict(
+                raw_ctx.get("resolution")
+                or batch.resolution
+                or {"method": ResolutionMethod.PENDING.value, "alert_level": None}
+            )
+            new_ctx_json: dict[str, Any] = {
+                "binding_revision": batch.binding_revision,
+                "resolution": resolution_dict,
+                "ir_refs": [r.model_dump(mode="json") for r in frozen_ir_refs],
+                "encrypted_payload": encrypted_payload,
+            }
+
+            total_units = len(schema.fields)
+            new_task_str = str(new_task_uuid)
+            new_task = TaskModel(
+                id=new_task_uuid,
+                kind=TaskKind.FILL.value,
+                company_id=resolved_company_uuid,
+                created_by=subject.user_uuid,
+                status=TaskStatus.QUEUED.value,
+                stage=TaskStage.VALIDATE.value,
+                completed_units=0,
+                total_units=total_units,
+                revision=0,
+                attempt=0,
+                next_attempt_at=now,
+                snapshot={
+                    "batch_id": str(src_fill.batch_id),
+                    "template_id": str(src_fill.template_id),
+                    "base_profile_version_id": str(base_ver_uuid) if base_ver_uuid else None,
+                    "source_task_id": str(source_uuid),
+                    "as_of_date": src_fill.as_of_date.isoformat(),
+                    "ir_refs": [r.model_dump(mode="json") for r in frozen_ir_refs],
+                },
+            )
+            session.add(new_task)
+            session.flush()
+
+            session.add(
+                FillTaskModel(
+                    task_id=new_task_uuid,
+                    batch_id=src_fill.batch_id,
+                    template_id=src_fill.template_id,
+                    base_profile_version_id=base_ver_uuid,
+                    as_of_date=src_fill.as_of_date,
+                    sensitivity_level=src_fill.sensitivity_level,
+                    task_context=new_ctx_json,
+                    source_task_id=source_uuid,
+                    defaults_applied=src_fill.defaults_applied,
+                )
+            )
+            evt = TaskEvent(
+                task_id=new_task_str,
+                id=1,
+                event=SseEventType.STAGE_CHANGED,
+                data=StageChangedEventData(
+                    task_id=new_task_str,
+                    revision=0,
+                    status=TaskStatus.QUEUED,
+                    stage=TaskStage.VALIDATE,
+                    completed_units=0,
+                    total_units=total_units,
+                ),
+            )
+            session.add(
+                TaskEventModel(
+                    task_id=new_task_uuid,
+                    seq=1,
+                    event_type=evt.event.value,
+                    payload=evt.data.model_dump(mode="json"),
+                )
+            )
+
+            self._audit_repo.append(
+                session,
+                request_id=request_id,
+                actor_id=subject.user_uuid,
+                action="FILL_APPLICATION_UPDATED",
+                resource_type="fill_task",
+                resource_id=new_task_uuid,
+                company_id=resolved_company_uuid,
+                sensitivity_level=src_fill.sensitivity_level,
+                decision="ALLOW",
+                context={
+                    "source_task_id": str(source_uuid),
+                    "base_profile_version_id": str(base_ver_uuid) if base_ver_uuid else None,
+                    "application_keys": sorted(merged_app.keys()),
+                },
+            )
+
+            resp_data = UpdateFillApplicationResponse(
+                task_id=new_task_str,
+                source_task_id=str(source_uuid),
+                status=TaskStatus.QUEUED,
+                stage=TaskStage.VALIDATE,
+                base_profile_version_id=str(base_ver_uuid) if base_ver_uuid else None,
+                application_keys=sorted(merged_app.keys()),
+            )
+            self._idempotency.complete(
+                session,
+                record_id=lookup.record_id,
+                resource_id=new_task_uuid,
+                response_status=202,
+                response_ref=resp_data.model_dump(mode="json"),
+            )
+
+        if self._outbox_dispatcher is not None:
+            self._outbox_dispatcher.dispatch_task(
+                task_id=str(new_task_uuid),
+                attempt=0,
+                queue="filling",
+            )
+
+        return FillingServiceResult(
+            data=resp_data,
+            status_code=202,
+            code="ACCEPTED",
+            message="已受理",
+            location=f"/api/v1/tasks/{new_task_str}",
+        )
+
+    # ------------------------------------------------------------------
     # 3. GET /fill-tasks/{task_id}
     # ------------------------------------------------------------------
 
@@ -984,12 +1208,18 @@ class FillingService:
                 and task_row.status
                 in (TaskStatus.SUCCEEDED.value, TaskStatus.PARTIAL_SUCCESS.value)
             )
+            app_entries, _ = decrypt_task_context_payload(self._settings.encryption_key, raw_ctx)
+            app_view = {
+                k: ApplicationInputItem(value=v.value, evidence=list(v.evidence))
+                for k, v in app_entries.items()
+            }
             errors = [ErrorItem.model_validate(e) for e in (task_row.errors or [])]
             data = FillTaskDetailResponse(
                 task_id=str(task_row.id),
                 status=TaskStatus(task_row.status),
                 stage=TaskStage(task_row.stage),
                 company_id=str(task_row.company_id) if task_row.company_id else None,
+                batch_id=str(fill_row.batch_id),
                 resolution=CompanyResolution.model_validate(raw_res),
                 template_id=str(fill_row.template_id),
                 base_profile_version_id=(
@@ -1002,6 +1232,7 @@ class FillingService:
                     str(fill_row.source_task_id) if fill_row.source_task_id else None
                 ),
                 defaults_applied=fill_row.defaults_applied,
+                application=app_view,
                 task_trust_score=(
                     float(fill_row.task_trust_score)
                     if fill_row.task_trust_score is not None
@@ -2373,6 +2604,7 @@ class FillingService:
                     base_profile_version_id=str(base_ver_uuid),
                     profile_field_id=payload.profile_field_id,
                     field_path=payload.field_path,
+                    standard_path=payload.standard_path,
                     new_value=payload.new_value,
                     reason=payload.reason,
                     evidence=list(payload.evidence),
@@ -2403,15 +2635,16 @@ class FillingService:
             session.add(new_ver)
             session.flush()
 
-            # Locate old target field row for HumanCorrectionModel FK
+            # Locate old target field row for HumanCorrectionModel FK (None when supplementing)
+            requested_path = payload.standard_path or payload.field_path
             target_field_path = next(
                 (
                     f.field_path
                     for f in base_profile.fields
                     if (payload.profile_field_id and f.profile_field_id == payload.profile_field_id)
-                    or (payload.field_path and f.field_path == payload.field_path)
+                    or (requested_path and f.field_path == requested_path)
                 ),
-                None,
+                requested_path,
             )
             assert target_field_path is not None
             old_target_row = session.execute(
@@ -2419,7 +2652,8 @@ class FillingService:
                     CompanyProfileFieldModel.profile_version_id == base_ver_uuid,
                     CompanyProfileFieldModel.field_path == target_field_path,
                 )
-            ).scalar_one()
+            ).scalar_one_or_none()
+            new_target_row: CompanyProfileFieldModel | None = None
 
             for pf in corr_res.new_profile.fields:
                 defn = ensure_field_definition(
@@ -2428,6 +2662,14 @@ class FillingService:
                     field_path=pf.field_path,
                 )
                 person_uuid = uuid.UUID(pf.person_id) if pf.person_id else None
+                if person_uuid is None and pf.field_path.startswith("people."):
+                    person_row = CompanyPersonModel(
+                        company_id=company_uuid,
+                        created_by=subject.user_uuid,
+                    )
+                    session.add(person_row)
+                    session.flush()
+                    person_uuid = person_row.id
                 f_row = CompanyProfileFieldModel(
                     profile_version_id=new_ver.id,
                     definition_id=defn.id,
@@ -2445,6 +2687,8 @@ class FillingService:
                 )
                 session.add(f_row)
                 session.flush()
+                if pf.field_path == target_field_path:
+                    new_target_row = f_row
 
                 for ev in pf.evidence:
                     if ev.artifact_id is None:
@@ -2469,9 +2713,11 @@ class FillingService:
                         )
                     )
 
+            corr_field_row = old_target_row or new_target_row
+            assert corr_field_row is not None
             corr_row = HumanCorrectionModel(
                 actor_id=subject.user_uuid,
-                profile_field_id=old_target_row.id,
+                profile_field_id=corr_field_row.id,
                 old_value=corr_res.old_value,
                 new_value=corr_res.new_value,
                 evidence=[ev.model_dump(mode="json") for ev in payload.evidence],

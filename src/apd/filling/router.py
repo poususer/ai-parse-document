@@ -14,6 +14,7 @@ from apd.filling.schemas import (
     CreateFillTaskRequest,
     CreateProfileCorrectionRequest,
     IssueDownloadRequest,
+    UpdateFillApplicationRequest,
 )
 from apd.filling.service import FillingService
 from apd.tasks.router import tasks_router
@@ -71,6 +72,33 @@ def create_filling_router(
     ) -> JSONResponse:
         req_id = extract_request_id(request)
         res = service.apply_defaults(
+            subject=subject,
+            request_id=req_id,
+            task_id=task_id,
+            idempotency_key=idempotency_key,
+            payload=payload,
+        )
+        headers = {"Location": res.location} if res.location else None
+        return success_response(
+            request_id=req_id,
+            status_code=res.status_code,
+            code=res.code,
+            message=res.message,
+            data=res.data.model_dump(mode="json"),
+            headers=headers,
+        )
+
+    @router.patch("/fill-tasks/{task_id}/application", status_code=202)
+    def patch_fill_task_application(
+        task_id: str,
+        payload: UpdateFillApplicationRequest,
+        request: Request,
+        subject: subject_dep,
+        service: service_dep,
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ) -> JSONResponse:
+        req_id = extract_request_id(request)
+        res = service.update_fill_application(
             subject=subject,
             request_id=req_id,
             task_id=task_id,

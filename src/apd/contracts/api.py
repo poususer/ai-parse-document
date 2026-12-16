@@ -224,6 +224,34 @@ SORT_WHITELISTS: dict[str, SortWhitelistSpec] = {
         default_sort="-created_at",
         tie_breaker_keys=("id",),
     ),
+    "/users": SortWhitelistSpec(
+        path="/users",
+        allowed_fields=("created_at", "subject", "display_name"),
+        default_sort="-created_at",
+        tie_breaker_keys=("id",),
+        wave=3,
+    ),
+    "/role-grants": SortWhitelistSpec(
+        path="/role-grants",
+        allowed_fields=("created_at", "expires_at"),
+        default_sort="-created_at",
+        tie_breaker_keys=("id",),
+        wave=3,
+    ),
+    "/batches": SortWhitelistSpec(
+        path="/batches",
+        allowed_fields=("created_at", "status"),
+        default_sort="-created_at",
+        tie_breaker_keys=("id",),
+        wave=3,
+    ),
+    "/eval/release-queue": SortWhitelistSpec(
+        path="/eval/release-queue",
+        allowed_fields=("created_at", "sample_ref"),
+        default_sort="-created_at",
+        tie_breaker_keys=("id",),
+        wave=3,
+    ),
 }
 
 WAVE2_SORT_WHITELISTS: dict[str, SortWhitelistSpec] = {
@@ -280,23 +308,33 @@ def resolve_sort_spec(path: str, sort_param: str | None) -> tuple[str, bool]:
 
 
 API_V1_ROUTES: tuple[ApiRouteSpec, ...] = (
-    # §2.1 Session (4)
+    # §2.1 Session (4 Wave 2 + 1 Stage 1 alias)
     ApiRouteSpec(method="POST", path="/auth/login"),
     ApiRouteSpec(method="POST", path="/auth/refresh"),
     ApiRouteSpec(method="POST", path="/auth/logout"),
     ApiRouteSpec(method="GET", path="/me"),
-    # §2.2 RBAC & Audit (3)
+    ApiRouteSpec(method="GET", path="/auth/me", wave=3),
+    # §2.2 RBAC & Audit (3 Wave 2 + 3 Stage 1)
     ApiRouteSpec(method="GET", path="/audit-logs"),
+    ApiRouteSpec(method="GET", path="/users", wave=3),
+    ApiRouteSpec(method="GET", path="/role-grants", wave=3),
     ApiRouteSpec(method="POST", path="/users/{user_id}/roles", requires_idempotency_key=True),
+    ApiRouteSpec(
+        method="PATCH",
+        path="/users/{user_id}/roles/{grant_id}",
+        wave=3,
+        requires_idempotency_key=True,
+    ),
     ApiRouteSpec(
         method="POST",
         path="/users/{user_id}/roles/{grant_id}/revoke",
         requires_idempotency_key=True,
     ),
-    # §3 Upload & Parse (11)
+    # §3 Upload & Parse (11 Wave 2 + 1 Stage 1)
     ApiRouteSpec(method="POST", path="/companies", requires_idempotency_key=True),
     ApiRouteSpec(method="GET", path="/companies"),
     ApiRouteSpec(method="POST", path="/batches", requires_idempotency_key=True),
+    ApiRouteSpec(method="GET", path="/batches", wave=3),
     ApiRouteSpec(
         method="POST",
         path="/companies/{company_id}/batches",
@@ -344,8 +382,14 @@ API_V1_ROUTES: tuple[ApiRouteSpec, ...] = (
         requires_if_match=True,
         requires_idempotency_key=True,
     ),
-    # §4.2 Fill & Download (7)
+    # §4.2 Fill & Download (7 Wave 2 + 2 preview + 1 Stage 1)
     ApiRouteSpec(method="POST", path="/fill-tasks", requires_idempotency_key=True),
+    ApiRouteSpec(
+        method="PATCH",
+        path="/fill-tasks/{task_id}/application",
+        wave=3,
+        requires_idempotency_key=True,
+    ),
     ApiRouteSpec(
         method="POST",
         path="/fill-tasks/{task_id}/apply-defaults",
@@ -378,15 +422,34 @@ API_V1_ROUTES: tuple[ApiRouteSpec, ...] = (
         requires_if_match=True,
         requires_idempotency_key=True,
     ),
-    # §5.1 Eval Datasets (6)
+    # §5.1 Eval Datasets (6 Wave 2 + 4 Stage 1)
     ApiRouteSpec(method="POST", path="/eval/datasets", requires_idempotency_key=True),
     ApiRouteSpec(method="GET", path="/eval/datasets"),
+    ApiRouteSpec(method="GET", path="/eval/release-queue", wave=3),
     ApiRouteSpec(
         method="POST",
         path="/eval/datasets/{dataset_id}/samples",
         requires_idempotency_key=True,
     ),
     ApiRouteSpec(method="GET", path="/eval/datasets/{dataset_id}/samples"),
+    ApiRouteSpec(
+        method="PATCH",
+        path="/eval/datasets/{dataset_id}/samples/{sample_id}",
+        wave=3,
+        requires_idempotency_key=True,
+    ),
+    ApiRouteSpec(
+        method="PUT",
+        path="/eval/datasets/{dataset_id}/samples/{sample_id}",
+        wave=3,
+        requires_idempotency_key=True,
+    ),
+    ApiRouteSpec(
+        method="DELETE",
+        path="/eval/datasets/{dataset_id}/samples/{sample_id}",
+        wave=3,
+        requires_idempotency_key=True,
+    ),
     ApiRouteSpec(
         method="POST",
         path="/eval/datasets/{dataset_id}/samples/{sample_id}/release",

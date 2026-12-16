@@ -7,6 +7,7 @@ import uuid
 import zipfile
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import pymupdf
 import pytest
@@ -107,7 +108,7 @@ def ingest_harness(
             subject=f"ingest-adm-{suffix}@local.dev",
             display_name="Ingest Admin",
         )
-        # Org-level OPERATOR for op_user and op2_user; ADMIN for admin_user.
+        # Org-level OPERATOR for op_user; batch-scoped OPERATOR for op2_user; ADMIN for admin_user.
         session.add(
             UserRoleModel(
                 user_id=op_user.id,
@@ -121,7 +122,7 @@ def ingest_harness(
                 user_id=op2_user.id,
                 role_id=roles[RoleCode.OPERATOR].id,
                 company_id=None,
-                permissions=[],
+                permissions=["batch:00000000-0000-0000-0000-000000000000"],
             )
         )
         session.add(
@@ -242,8 +243,15 @@ def test_all_11_api_section_3_routes_chunk_upload_seal_and_reparse(
     assert resp_bad_sort.status_code == 400
     assert resp_bad_sort.json()["code"] == ErrorCode.REQ_INVALID.value
 
+    with session_scope(pg_session_factory) as s:
+        co_a_row = s.get(CompanyModel, uuid.UUID(company_a))
+        co_b_row = s.get(CompanyModel, uuid.UUID(company_b))
+        assert co_a_row is not None and co_b_row is not None
+        cf_iso = quote(co_a_row.created_at.isoformat(), safe="")
+        ct_iso = quote((co_b_row.created_at + timedelta(microseconds=1)).isoformat(), safe="")
+
     page1 = client.get(
-        "/api/v1/companies?limit=1&sort=display_name",
+        f"/api/v1/companies?limit=1&sort=display_name&created_from={cf_iso}&created_to={ct_iso}",
         headers={"X-Test-User-ID": op_id},
     )
     assert page1.status_code == 200
@@ -251,7 +259,8 @@ def test_all_11_api_section_3_routes_chunk_upload_seal_and_reparse(
     assert page1.json()["meta"]["has_more"] is True
     cursor1 = page1.json()["meta"]["next_cursor"]
     page2 = client.get(
-        f"/api/v1/companies?limit=1&sort=display_name&cursor={cursor1}",
+        f"/api/v1/companies?limit=1&sort=display_name"
+        f"&created_from={cf_iso}&created_to={ct_iso}&cursor={cursor1}",
         headers={"X-Test-User-ID": op_id},
     )
     assert page2.status_code == 200
@@ -262,7 +271,8 @@ def test_all_11_api_section_3_routes_chunk_upload_seal_and_reparse(
 
     # Cursor bound to principal cannot be reused by op2.
     bad_cursor = client.get(
-        f"/api/v1/companies?limit=1&sort=display_name&cursor={cursor1}",
+        f"/api/v1/companies?limit=1&sort=display_name"
+        f"&created_from={cf_iso}&created_to={ct_iso}&cursor={cursor1}",
         headers={"X-Test-User-ID": op2_id},
     )
     assert bad_cursor.status_code == 400
@@ -629,8 +639,25 @@ def test_optional_company_rebind_merge_rbac_binding_revision_and_download_invali
         },
         headers={"X-Test-User-ID": op_id, "Idempotency-Key": str(uuid.uuid4())},
     )
-    # OPERATOR cannot call resolve-company -> 403 AUTH_FORBIDDEN.
-    assert blocked_resolve.status_code == 403
+    # P0-01: OPERATOR holds COMPANY_RESOLVE (in-flight PARSE returns 409 TASK_STATE_CONFLICT);
+    # ADMIN still cannot resolve-company -> 403 AUTH_FORBIDDEN.
+    assert blocked_resolve.status_code == 409
+    assert (
+        client.post(
+            f"/api/v1/batches/{batch_id}/resolve-company",
+            json={
+                "action": CompanyResolveAction.REBIND.value,
+                "target_company_id": co_a,
+                "binding_revision": 0,
+                "reason": "INITIAL_BIND",
+            },
+            headers={
+                "X-Test-User-ID": ingest_harness["admin_id"],
+                "Idempotency-Key": str(uuid.uuid4()),
+            },
+        ).status_code
+        == 403
+    )
 
     # Grant REVIEWER batch permission on unbound batch + company A only (not company B yet).
     with session_scope(pg_session_factory) as s:

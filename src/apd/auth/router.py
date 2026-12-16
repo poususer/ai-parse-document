@@ -20,6 +20,8 @@ from apd.auth.service import (
     LoginRequest,
     RefreshRequest,
     RevokeRoleRequest,
+    UpdateRoleGrantRequest,
+    build_me_payload,
 )
 
 auth_router = APIRouter(tags=["auth"])
@@ -145,20 +147,90 @@ def logout(
 
 
 @auth_router.get("/me")
+@auth_router.get("/auth/me")
 def get_me(
     request: Request,
     subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
 ) -> JSONResponse:
-    """`GET /me` — return authenticated user's ID, active roles, and scoped company IDs."""
+    """`GET /me` and `GET /auth/me` — return identity, roles, extra permissions & capabilities."""
     req_id = extract_request_id(request)
     return success_response(
         request_id=req_id,
         status_code=200,
-        data={
-            "user_id": subject.principal.user_id,
-            "roles": [r.value for r in subject.principal.roles],
-            "company_ids": list(subject.principal.company_ids),
-        },
+        data=build_me_payload(subject),
+    )
+
+
+@auth_router.get("/users")
+def list_users(
+    request: Request,
+    subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
+    container: Annotated[AuthContainer, Depends(get_auth_container)],
+    status: Annotated[str | None, Query()] = None,
+    search: Annotated[str | None, Query()] = None,
+    subject_filter: Annotated[str | None, Query(alias="subject")] = None,
+    created_from: Annotated[str | None, Query()] = None,
+    created_to: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
+    cursor: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query()] = 20,
+) -> JSONResponse:
+    """`GET /users` — ADMIN-only paginated user directory with active grant summaries."""
+    req_id = extract_request_id(request)
+    items, meta = AuthService(container).list_users(
+        request_id=req_id,
+        actor=subject,
+        status=status,
+        search=search or subject_filter,
+        created_from=created_from,
+        created_to=created_to,
+        sort=sort,
+        cursor=cursor,
+        limit=limit,
+    )
+    return success_response(
+        request_id=req_id,
+        status_code=200,
+        data={"items": items},
+        meta=meta,
+    )
+
+
+@auth_router.get("/role-grants")
+def list_role_grants(
+    request: Request,
+    subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
+    container: Annotated[AuthContainer, Depends(get_auth_container)],
+    user_id: Annotated[str | None, Query()] = None,
+    role: Annotated[str | None, Query()] = None,
+    company_id: Annotated[str | None, Query()] = None,
+    include_expired: Annotated[bool, Query()] = False,
+    created_from: Annotated[str | None, Query()] = None,
+    created_to: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
+    cursor: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query()] = 20,
+) -> JSONResponse:
+    """`GET /role-grants` — ADMIN-only paginated role grant directory."""
+    req_id = extract_request_id(request)
+    items, meta = AuthService(container).list_role_grants(
+        request_id=req_id,
+        actor=subject,
+        user_id=user_id,
+        role=role,
+        company_id=company_id,
+        include_expired=include_expired,
+        created_from=created_from,
+        created_to=created_to,
+        sort=sort,
+        cursor=cursor,
+        limit=limit,
+    )
+    return success_response(
+        request_id=req_id,
+        status_code=200,
+        data={"items": items},
+        meta=meta,
     )
 
 
@@ -239,6 +311,34 @@ def revoke_user_role(
     """`POST /users/{user_id}/roles/{grant_id}/revoke` — revoke grant & bump auth_version."""
     req_id = extract_request_id(request)
     status_code, data = AuthService(container).revoke_role(
+        request_id=req_id,
+        actor=subject,
+        target_user_id=user_id,
+        grant_id=grant_id,
+        payload=payload,
+        idempotency_key=idempotency_key,
+        actual_path=request.url.path,
+    )
+    return success_response(
+        request_id=req_id,
+        status_code=status_code,
+        data=data,
+    )
+
+
+@auth_router.patch("/users/{user_id}/roles/{grant_id}")
+def update_user_role_grant(
+    user_id: str,
+    grant_id: str,
+    request: Request,
+    payload: UpdateRoleGrantRequest,
+    subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
+    container: Annotated[AuthContainer, Depends(get_auth_container)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> JSONResponse:
+    """`PATCH /users/{user_id}/roles/{grant_id}` — update permissions/expiry & bump auth_version."""
+    req_id = extract_request_id(request)
+    status_code, data = AuthService(container).update_role_grant(
         request_id=req_id,
         actor=subject,
         target_user_id=user_id,

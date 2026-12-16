@@ -792,7 +792,8 @@ def test_end_to_end_12_routes_reuse_isolation_defaults_red_alerts_and_correction
     assert r_page.json()["data"]["page"] == 1
     assert len(r_page.json()["data"]["elements"]) > 0
 
-    # 9. POST /companies/{id}/corrections: OPERATOR 403, 428, 412, REVIEWER 201
+    # 9. POST /companies/{id}/corrections: ADMIN 403, 428, 412, OPERATOR/REVIEWER 201 (P0-01)
+    admin_hdr: dict[str, str] = filling_harness["admin_headers"]
     rev_hdr: dict[str, str] = filling_harness["rev_headers"]
     corr_payload = {
         "base_profile_version_id": pv1_id,
@@ -810,7 +811,7 @@ def test_end_to_end_12_routes_reuse_isolation_defaults_red_alerts_and_correction
     assert (
         client.post(
             f"/api/v1/companies/{company_id}/corrections",
-            headers={**op_hdr, "If-Match": co_etag, "Idempotency-Key": str(uuid.uuid4())},
+            headers={**admin_hdr, "If-Match": co_etag, "Idempotency-Key": str(uuid.uuid4())},
             json=corr_payload,
         ).status_code
         == 403
@@ -834,7 +835,7 @@ def test_end_to_end_12_routes_reuse_isolation_defaults_red_alerts_and_correction
 
     r_corr = client.post(
         f"/api/v1/companies/{company_id}/corrections",
-        headers={**rev_hdr, "If-Match": co_etag, "Idempotency-Key": str(uuid.uuid4())},
+        headers={**op_hdr, "If-Match": co_etag, "Idempotency-Key": str(uuid.uuid4())},
         json=corr_payload,
     )
     assert r_corr.status_code == 201

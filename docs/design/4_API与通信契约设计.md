@@ -1,6 +1,6 @@
 # 4 API 与通信契约设计
 
-**实施定稿 v1.1**。依据 `../../requirement.md`、[增量单](../../requirement_delta_v1_1.md)、[信任边界](1_系统与技术架构设计.md)、[算法](2_AI能力与编排设计.md)和[数据字典](3_数据模型与存储设计.md)。路径相对内网同源 `/api/v1`。`<…>` 均为合成占位符。共 65 条方法与路径组合，含 20 条双评测与门禁治理接口。Wave 2 交付 57 条，Wave 3 扩展看板、ENFORCE 切流审批/回滚及免下载逐页光栅预览。
+**实施定稿 v1.2（含 Stage 1 闭环增补）**。依据 `../../requirement.md`、[增量单](../../requirement_delta_v1_1.md)、[信任边界](1_系统与技术架构设计.md)、[算法](2_AI能力与编排设计.md)和[数据字典](3_数据模型与存储设计.md)。路径相对内网同源 `/api/v1`。`<…>` 均为合成占位符。共 75 条方法与路径组合（Wave 2 核心 57 条，Wave 3 扩展看板、ENFORCE 切流审批/回滚、免下载逐页光栅预览及 Stage 1 业务闭环接口，共 22 张排序白名单）。
 
 ## 1. 通用约定
 
@@ -39,6 +39,10 @@
 | `/eval/llm-runs/{task_id}/report` | `combination_key,total_score` | `combination_key`，同分按组合 |
 | `/eval/llm-dashboard` | `created_at,combination_key,total_score` | 每运行每组合一项，追加 `task_id,combination_key` |
 | `/tasks` | `created_at,kind,status` | 通用 |
+| `/users` | `created_at,subject,display_name` | 通用（Wave 3） |
+| `/role-grants` | `created_at,expires_at` | 通用（Wave 3） |
+| `/batches` | `created_at,status` | 通用（Wave 3） |
+| `/eval/release-queue` | `created_at,sample_ref` | 通用（Wave 3） |
 
 **幂等与并发**。除认证外的 POST、PATCH 带高熵 `Idempotency-Key`，按主体、方法、实际路径和键摘要隔离。请求摘要含规范化载荷、附件摘要和适用的 `If-Match`。重放先验权，再返回原资源现状，禁止重复派单或计费。在途返回 `REQ_IN_PROGRESS` 和 `Retry-After`，异体同键返回 `REQ_IDEMPOTENCY_CONFLICT`。至少保留 24 小时，在途不失效。分片 PUT 按文件、片号和摘要天然幂等。签名 URL 不缓存，重复签发不延长原窗口。
 
@@ -55,7 +59,7 @@
 | `POST /auth/login` | `{"subject":"<subject>","password":"<credential>"}`，内网身份校验 | `{"access_token":"<jwt>","expires_in":900,"token_type":"Bearer"}`，另设刷新 Cookie |
 | `POST /auth/refresh` | HttpOnly 刷新 Cookie、CSRF 头与 `{}` | 仅签发新的 Access JWT，不延长刷新有效期 |
 | `POST /auth/logout` | 刷新凭证及 CSRF 头 | 204，递增 `auth_version`，清除 Cookie，所有设备退出 |
-| `GET /me` | Bearer | `{"user_id":"<user_id>","roles":["OPERATOR"],"company_ids":["<company_id>"]}` |
+| `GET /me` / `GET /auth/me` | Bearer | 返回 `user_id,subject,display_name,roles,company_ids,permissions,extra_permissions,batch_ids,has_org_scope,grants,capabilities` |
 
 内网身份适配器验密。Access JWT 15 分钟，Refresh JWT 固定 7 天，分离用途和受众。校验算法白名单、签名、签发方、受众、类型、过期、`sub`、登录标识 `sid`、数据库里的启用状态与 `auth_version`。刷新保持 `sid`，Cookie 设 `Secure/HttpOnly/SameSite=Strict` 且限认证路径，校验来源与 CSRF。停用、撤权或退出使旧凭证全部失效，长连接每次推送及心跳前复核。JWT 禁入查询串、日志及 SSE URL。
 
@@ -63,20 +67,24 @@
 
 | 能力 | `OPERATOR` | `REVIEWER` | `ADMIN` |
 |---|---|---|---|
-| 建公司、上传、定级、触发解析、填表和套用默认 | 是 | — | — |
-| 授权公司的档案、证据、成品与报告（含逐页光栅预览） | 是 | 是 | — |
-| 归属改绑或合并、异常字段纠错、独立复核脱敏副本和离线回流 | — | 是 | — |
+| 建公司、上传、定级、触发解析、填表、套用默认与重填 | 是 | —（注：纠错后重填与套用默认可用） | — |
+| 授权/组织公司的档案、证据、成品与报告（含逐页光栅预览） | 是 | 是 | — |
+| 归属改绑/合并、原地纠错/补录 | 是 | 是 | — |
+| 独立复核脱敏副本、队列审核与离线回流 | — | 是 | — |
 | 已发布模板清单 | 是 | 是 | 是 |
 | 模板导入、映射、修订、发布 | — | — | 是 |
-| 数据集、双评测、分数、去值报告、ENFORCE 切流审批与回滚 | — | — | 是 |
-| 去值审计查询、授予与撤销权限 | — | — | 是 |
+| 数据集、样本增删改、双评测、分数、去值报告、ENFORCE 切流与回滚 | — | — | 是 |
+| 去值审计查询、用户/授权列表、授予/更新/撤销权限 | — | — | 是 |
 
-角色可叠加，逐项校验公司、用途、密级。仅组织级操作员可建公司，创建时赋该公司权限。敏感下载另需 `sensitive.download`，评测原始 I/O 需 `eval.trace.read` 和全部来源公司授权。管理员无隐含业务读取权。复核者不能审批自己的材料或纠错，回流审核走离线命令。任务、订阅、下载继承资源权限，取消限仍有执行权的发起人。无权探测 ID 返回 404，已知动作缺权限 403。服务主体不可交互登录。
+角色可叠加，逐项校验公司、用途、密级。禁止创建公司级 `ADMIN`（`company_id` 非空返回 400 `REQ_INVALID`），`ADMIN` 仅允许 `ORG` 级且无客户原件/业务页图读取权。`ORG` 级 `OPERATOR`/`REVIEWER`（`company_id=None` 且无 `batch:<id>` 范围限制）可访问全组织公司列表、批次列表及全部组织业务任务；`OPERATOR` 对所负责或组织级公司直接拥有上传、封包、归属处理、填表、原地纠错/缺失补录及重填全闭环权限；`REVIEWER` 作为可选复核与样本放行角色。`sensitive.download` 须显式授予（含本地开发种子 `user@local.dev` 的 `OPERATOR` 组织授权），评测原始 I/O 需 `eval.trace.read` 和全部来源公司授权。复核者不能审批自己的材料或纠错，回流审核走离线命令。任务、订阅、下载继承资源权限，取消限仍有执行权的发起人。无权探测 ID 返回 404，已知动作缺权限 403。服务主体不可交互登录。
 
 | 方法与路径 | 请求 | 响应 |
 |---|---|---|
 | `GET /audit-logs` | `?resource_id=<id>&created_from=<time>` | `items` 含 `request_id,actor_id,action,decision,reason_code,created_at`，无正文 |
-| `POST /users/{user_id}/roles` | `{"code":"REVIEWER","company_id":"<company_id>","permissions":[],"expires_at":"<time>"}` | 201，`{"grant_id":"<grant_id>"}`，附加权限仅限角色许可的显式授权 |
+| `GET /users` | `?subject=<q>&search=<q>&status=ACTIVE&sort=created_at&limit=20` | 仅 `ADMIN`，分页返回 `user_id,subject,display_name,status,is_service_account,created_at,active_grants` |
+| `GET /role-grants` | `?user_id=<id>&role=REVIEWER&company_id=<id>&active_only=true` | 仅 `ADMIN`，分页返回授权含 `grant_id,user_id,role,company_id,permissions,extra_permissions,batch_ids,expires_at,is_active` |
+| `POST /users/{user_id}/roles` | `{"code":"REVIEWER","company_id":"<company_id>","permissions":["sensitive.download","batch:<id>"],"expires_at":"<time>"}` | 201，`{"grant_id":"<grant_id>"}`，附加权限仅限角色许可（`ADMIN` 仅允许 `company_id=null`） |
+| `PATCH /users/{user_id}/roles/{grant_id}` | `{"permissions":[...],"expires_at":"<time>","clear_expires_at":false}` | 200，更新附加权限/`batch:<id>`/过期时间并递增 `auth_version` |
 | `POST /users/{user_id}/roles/{grant_id}/revoke` | `{"reason":"<reason_code>"}` | `{"revoked":true}`，使授权到期并提升 `auth_version` |
 
 登录、刷新、退出、授权变更、定级与封包、路由拒绝、外联与脱敏、档案读取和纠错、离线审核回流、模板发布、评测冻结和执行、门禁与 ENFORCE 切流/回滚、取消、逐页预览（轻量 `PREVIEW_PAGE_VIEW`）、下载签发与高风险正式下载（`PDF_DOWNLOAD_EXPORT`）均写 `audit_logs`。写入同事务记录，受控读取、切流/回滚和出站先持久化审计再变更状态，审计不可用时拒绝高风险操作。仅记 ID、用途、决策、版本和计量，禁止记录凭据、查询串、明文值和模型正文。
@@ -89,7 +97,8 @@
 | `GET /companies` | `?limit=20` | `items` 含 `company_id,display_name,active_profile_version_id` |
 | `POST /batches` | 见下例，`company_id` 可省略，必传 `sensitivity_level` 和文件清单 | 201，`OPEN`，未绑定返回 `company_id=null`，密级无默认值 |
 | `POST /companies/{company_id}/batches` | 保留已选公司入口，正文不重复传公司 | 201，与指定公司创建批次相同 |
-| `GET /batches/{batch_id}` | 无请求体 | `batch_id,company_id,binding_revision,resolution,sensitivity_level,status,documents`，逐件含 `doc_id,upload_status,received_parts,task_id`，未派单时任务为空 |
+| `GET /batches` | `?company_id=<id>&status=OPEN&sensitivity_level=<lvl>&limit=20` | 分页返回授权批次含 `batch_id,company_id,uploaded_by,part_size_bytes,status,document_count,ready_document_count,uploaded_parts_count,total_parts_count,documents`（含 `filename,received_parts` 断点续传）；`ADMIN` 403 |
+| `GET /batches/{batch_id}` | 无请求体 | `batch_id,company_id,uploaded_by,part_size_bytes,binding_revision,resolution,sensitivity_level,status,created_at,sealed_at,expires_at,documents`，逐件含 `doc_id,filename,upload_status,received_parts,task_id` |
 | `POST /batches/{batch_id}/resolve-company` | `{"action":"REBIND","target_company_id":"<target_id>","binding_revision":1,"reason":"<reason_code>"}` | 200，`batch_id,company_id,binding_revision,resolution`，`action` 仅 `REBIND/MERGE` |
 | `PUT /batches/{batch_id}/documents/{doc_id}/parts/{part_no}` | 二进制分片、`Content-Range`、`X-Part-SHA256` | `{"part_no":1,"received":true}`，同号同摘要可重传 |
 | `POST /batches/{batch_id}/documents/{doc_id}/complete` | `{"part_count":1,"sha256":"<digest>"}` | `{"doc_id":"<doc_id>","upload_status":"READY"}` |
@@ -152,8 +161,9 @@
 | 方法与路径 | 请求 | 响应 |
 |---|---|---|
 | `POST /fill-tasks` | 见示例，`batch_id` 与 `base_profile_version_id` 恰选一个 | 202，`task_id,status,stage`，`Location` 指向统一任务查询 |
-| `POST /fill-tasks/{task_id}/apply-defaults` | `{"confirmed":true}`，原任务 ID，业务员显式确认 | 202，`task_id,source_task_id,status,stage,defaults_applied`，`Location` 指向新的 `FILL` |
-| `GET /fill-tasks/{task_id}` | 无请求体 | `task_id,status,company_id,resolution,template_id,base_profile_version_id,as_of_date,source_task_id,defaults_applied,task_trust_score,has_red_alerts,render_check,pdf_available,errors` |
+| `POST /fill-tasks/{task_id}/apply-defaults` | `{"confirmed":true}`，原任务 ID，显式确认 | 202，`task_id,source_task_id,status,stage,defaults_applied`，`Location` 指向新的 `FILL` |
+| `PATCH /fill-tasks/{task_id}/application` | `Idempotency-Key`，`{"application":{"application.xxx":{"value":...,"evidence":[...]}},"use_latest_profile":true}` | 202，`task_id,source_task_id,status,stage,base_profile_version_id,application_keys`，合并 `application.*` 并按需取最新活跃档案重填 |
+| `GET /fill-tasks/{task_id}` | 无请求体 | `task_id,status,company_id,batch_id,resolution,template_id,base_profile_version_id,as_of_date,source_task_id,defaults_applied,application,task_trust_score,has_red_alerts,render_check,pdf_available,errors` |
 | `GET /fill-tasks/{task_id}/fields` | 可按 `value_source_tier,render_status,alert_level` 筛选 | 按域返回 `field_id,output_value,value_source_tier,confidence_score,alert_level,conflicts,render_status,reason,inputs` |
 | `GET /fill-tasks/{task_id}/report` | 可按 `exceptions_only=true` 筛选 | `task_trust_score,has_red_alerts,resolution,conflicts,summary,missing_required,uncovered_documents,checks,items`，逐域项同字段接口并附证据与待补项 |
 | `POST /fill-tasks/{task_id}/download` | `{"purpose":"<purpose_code>"}` | `{"url":"<temporary_internal_url>","expires_at":"<time>","sha256":"<digest>","has_red_alerts":true}`，仅可下载成品 |
@@ -208,7 +218,7 @@
 | `GET /documents/{doc_id}/pages/{page}` | `?artifact_id=<artifact_id>` | `doc_id,page,page_kind,elements`，限被授权的冻结 IR 页面与定位，逻辑页返回源位置 |
 | `GET /documents/{doc_id}/preview` | 无请求体（限 `OPERATOR`/`REVIEWER`，`ADMIN` 返回 403） | 200，`doc_id,batch_id,media_type,sensitivity_level,preview_supported,render_mode,page_count,pages,unsupported_reason` |
 | `GET /documents/{doc_id}/preview/pages/{page}` | `?dpi=150&format=png`（限 `OPERATOR`/`REVIEWER`，`ADMIN` 返回 403） | 200，服务端光栅化/文本安全降级渲染并烧录水印，强制 `inline`、`no-store, max-age=0`、`nosniff`，审计 `PREVIEW_PAGE_VIEW` |
-| `POST /companies/{company_id}/corrections` | 当前公司 `If-Match`、基版、异常字段、修正值、理由、证据 | 201，`correction_id,profile_version_id,version_no,changed_paths` 和新 `ETag` |
+| `POST /companies/{company_id}/corrections` | 当前公司 `If-Match`、基版、`profile_field_id` 或 `standard_path`/`field_path`、修正值、理由、证据 | 201，`correction_id,profile_version_id,version_no,changed_paths` 和新 `ETag`；目标标准字段未抽出时按 `standard_path` 新建补录 `HUMAN_CONFIRMED` |
 
 ```json
 {"profile_field_id":"<profile_field_id>","field_path":"company.legal_name","normalized_value":"<synthetic_a>",
@@ -228,7 +238,7 @@
 {"correction_id":"<correction_id>","profile_version_id":"<new_base_id>","version_no":2,"changed_paths":["company.legal_name"]}
 ```
 
-接收当前基础档案中 `LOW_CONFIDENCE/CONFLICT/MISSING` 或带黄红警的实证纠错，包含模型已裁决冲突。服务端从旧行取旧值，核验证据归属、规范值与权限，生成 `HUMAN_CONFIRMED` 的 `DOCUMENT_EXTRACTED`，保留冲突轨迹，原有推导重新计算。无依据时拒绝写值，补充材料另建批次。模板问题走模板纠错。新 PDF 必须显式触发新任务。
+接收当前基础档案中 `LOW_CONFIDENCE/CONFLICT/MISSING`、带黄红警字段，以及模板需要但基础档案尚未抽出的静态标准路径（无 `profile_field_id`，通过 `standard_path`/`field_path` 补录，`profile.v1` 注册路径校验且拒绝 `application.*`/`ad_hoc.*` 动态路径）的实证纠错/补录，包含模型已裁决冲突。服务端核验证据归属、规范值与权限，生成 `HUMAN_CONFIRMED` 的 `DOCUMENT_EXTRACTED`（缺失项补录置置信度 0.95），保留冲突轨迹，原有推导重新计算。无依据时拒绝写值。模板问题走模板纠错；本次专属上下文请通过 `PATCH /fill-tasks/{task_id}/application` 修订并自动重填，或新触发任务消费最新基版。
 
 ## 5. 双评测作为独立资源
 
@@ -238,10 +248,14 @@
 |---|---|---|
 | `POST /eval/datasets` | `{"dataset_key":"<key>","kind":"GOLDEN"}` | 201，`dataset_id,version_no,status`，初始 `DRAFT` |
 | `GET /eval/datasets` | `?kind=GOLDEN&status=FROZEN` | `items` 含 `dataset_id,version_no,kind,status,sample_count` |
-| `POST /eval/datasets/{dataset_id}/samples` | `multipart/form-data`，`metadata` 如下，`gold` 为受控 JSON（`GOLDEN` 必传），批量端到端真值另附人工标准 `gold_pdf` | 201，`sample_id,sample_hash,sensitivity_level`，服务端绑定答案摘要，仅评分可读，从已授权封包生成清单，不能自报降级 |
-| `GET /eval/datasets/{dataset_id}/samples` | 可按 `split` 过滤 | `items` 含 `sample_id,sample_ref,split,tags,has_gold`，不含答案 |
-| `POST /eval/datasets/{dataset_id}/samples/{sample_id}/release` | `{"decision":"APPROVE","reason":"<reason_code>"}` | `{"release_audit_id":"<audit_id>"}`，仅独立审查已单独上传的脱敏副本 |
-| `POST /eval/datasets/{dataset_id}/freeze` | `{"expected_sample_count":120}` | `dataset_id,status,manifest_hash`，校验标注、来源、划分和发布记录后冻结 |
+| `GET /eval/release-queue` | `?dataset_id=<id>&status=PENDING&limit=20`（需 `REDACTED_COPY_REVIEW`） | 分页返回 `redacted_copy=true` 的样本复核队列，含 `dataset_id,dataset_key,dataset_status,sample_id,sample_ref,release_decision,release_status,can_review` |
+| `POST /eval/datasets/{dataset_id}/samples` | `multipart/form-data`，`metadata`（含可选 `redacted_copy`）、可选 `input_file`/`redacted_file`、`gold`、`gold_pdf` | 201，`sample_id,sample_hash,sensitivity_level,has_gold,has_gold_pdf,redacted_copy,release_status`；禁止把原始 `SENSITIVE` 未脱敏源标记为 `redacted_copy` |
+| `GET /eval/datasets/{dataset_id}/samples` | 可按 `split` 过滤 | `items` 含 `sample_id,sample_ref,split,tags,has_gold,has_gold_pdf,redacted_copy,release_decision,release_status`，不含答案 |
+| `PATCH /eval/datasets/{dataset_id}/samples/{sample_id}` | `Idempotency-Key`，JSON 或 `multipart/form-data`（`metadata`, `redacted_file`, `gold`, `gold_pdf`） | 200，仅 `DRAFT` 集允许更新字段/标记 `redacted_copy` 或上传 `redacted_file`，重置待复核状态 |
+| `PUT /eval/datasets/{dataset_id}/samples/{sample_id}` | `Idempotency-Key`，`multipart/form-data`（同 POST） | 200，仅 `DRAFT` 集允许整体替换样本（含 `REJECT` 被驳回样本），清零 `release_audit_id` 与驳回决策 |
+| `DELETE /eval/datasets/{dataset_id}/samples/{sample_id}` | `Idempotency-Key` | 200，`{"deleted":true,"sample_id":"<id>","dataset_id":"<id>","previous_release_decision":"REJECT"}`，仅 `DRAFT` 集（含 `REJECT` 样本），审计 `EVAL_SAMPLE_REMOVED` |
+| `POST /eval/datasets/{dataset_id}/samples/{sample_id}/release` | `{"decision":"APPROVE","reason":"<reason_code>"}` | `{"release_audit_id":"<audit_id>"}`，仅独立审查 `redacted_copy=true` 样本 |
+| `POST /eval/datasets/{dataset_id}/freeze` | `{"expected_sample_count":120}` | `dataset_id,status,manifest_hash`，校验标注、来源、划分和发布记录后冻结（驳回样本经 `DELETE` 移除或 `PUT`/`PATCH` 替换重审后即可冻结） |
 
 ```json
 {"sample_ref":"<sample_ref>","batch_id":"<batch_id>","template_id":"<template_id>",
@@ -320,7 +334,9 @@
 
 ```json
 {"task_id":"<task_id>","kind":"FILL","status":"RUNNING","stage":"RENDER","completed_units":80,
- "total_units":166,"revision":12,"last_event_id":"27","cancel_requested":false,"error_code":null,"errors":[]}
+ "total_units":166,"revision":12,"last_event_id":"27","cancel_requested":false,
+ "company_id":"<company_id>","batch_id":"<batch_id>","template_id":"<template_id>",
+ "resource_id":"<task_id>","created_at":"<time>","error_code":null,"errors":[]}
 ```
 
 `QUEUED → RUNNING → SUCCEEDED/PARTIAL_SUCCESS/FAILED/CANCELLED`，排队可取消，受控重试从运行退回排队。`stage` 严格使用文档 3 的 `kind` 阶段表。`last_event_id` 是与当前快照一致的任务内十进制序号字符串，空历史为 `"0"`，与 `revision` 分开。

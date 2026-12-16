@@ -224,14 +224,21 @@ def test_login_refresh_logout_revocation_and_security_guards(
             == 401
         )
 
-        # GET /me succeeds with Access JWT.
+        # GET /me and GET /auth/me succeed with Access JWT.
         me_resp = client.get("/api/v1/me", headers={"Authorization": f"Bearer {access_1}"})
         assert me_resp.status_code == 200
-        assert me_resp.json()["data"] == {
-            "user_id": str(op_user.id),
-            "roles": ["OPERATOR"],
-            "company_ids": [str(company.id)],
-        }
+        me_data = me_resp.json()["data"]
+        assert me_data["user_id"] == str(op_user.id)
+        assert me_data["roles"] == ["OPERATOR"]
+        assert me_data["company_ids"] == [str(company.id)]
+        assert me_data["extra_permissions"] == []
+        assert me_data["capabilities"]["can_fill"] is True
+        assert me_data["capabilities"]["can_sensitive_download"] is False
+        auth_me_resp = client.get(
+            "/api/v1/auth/me", headers={"Authorization": f"Bearer {access_1}"}
+        )
+        assert auth_me_resp.status_code == 200
+        assert auth_me_resp.json()["data"] == me_data
 
         # Refresh without CSRF header -> 403 AUTH_FORBIDDEN.
         no_csrf = client.post("/api/v1/auth/refresh", json={})

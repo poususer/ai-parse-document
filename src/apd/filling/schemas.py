@@ -93,17 +93,46 @@ class FillTaskDetailResponse(ContractModel):
     status: TaskStatus
     stage: TaskStage
     company_id: OpaqueId | None = None
+    batch_id: OpaqueId | None = None
     resolution: CompanyResolution
     template_id: OpaqueId
     base_profile_version_id: OpaqueId | None = None
     as_of_date: date
     source_task_id: OpaqueId | None = None
     defaults_applied: bool = False
+    application: dict[str, ApplicationInputItem] = Field(default_factory=dict)
     task_trust_score: float | None = None
     has_red_alerts: bool | None = None
     render_check: RenderCheck | dict[str, Any] | None = None
     pdf_available: bool = False
     errors: list[ErrorItem] = Field(default_factory=list)
+
+
+class UpdateFillApplicationRequest(ContractModel):
+    """`PATCH /fill-tasks/{task_id}/application` request payload."""
+
+    application: dict[str, ApplicationInputItem] = Field(default_factory=dict)
+    use_latest_profile: bool = True
+
+    @model_validator(mode="after")
+    def _validate_application_keys(self) -> UpdateFillApplicationRequest:
+        for path in self.application:
+            if not path.startswith("application."):
+                raise ValueError(
+                    f"application key {path!r} must use 'application.' prefix"
+                )
+        return self
+
+
+class UpdateFillApplicationResponse(ContractModel):
+    """`PATCH /fill-tasks/{task_id}/application` 202 response."""
+
+    task_id: OpaqueId
+    source_task_id: OpaqueId
+    status: TaskStatus
+    stage: TaskStage
+    base_profile_version_id: OpaqueId | None = None
+    application_keys: list[str] = Field(default_factory=list)
 
 
 class FillTaskFieldItem(ContractModel):
@@ -232,6 +261,7 @@ class CreateProfileCorrectionRequest(ContractModel):
     base_profile_version_id: OpaqueId
     profile_field_id: OpaqueId | None = None
     field_path: str | None = None
+    standard_path: str | None = None
     new_value: Any
     reason: str = Field(min_length=1)
     evidence: list[EvidenceRef] = Field(min_length=1)
@@ -246,8 +276,14 @@ class CreateProfileCorrectionRequest(ContractModel):
 
     @model_validator(mode="after")
     def _require_target_selector(self) -> CreateProfileCorrectionRequest:
-        if self.profile_field_id is None and self.field_path is None:
-            raise ValueError("Must specify profile_field_id or field_path")
+        if self.profile_field_id is None and self.field_path is None and self.standard_path is None:
+            raise ValueError("Must specify profile_field_id, field_path, or standard_path")
+        if (
+            self.field_path is not None
+            and self.standard_path is not None
+            and self.field_path != self.standard_path
+        ):
+            raise ValueError("field_path and standard_path must match when both are provided")
         return self
 
 

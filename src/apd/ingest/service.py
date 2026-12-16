@@ -48,6 +48,7 @@ from apd.ingest.schemas import (
     BatchCreatedDocItem,
     BatchDetailData,
     BatchDocumentDetailItem,
+    BatchListItem,
     BatchResolutionView,
     CompanyCreatedData,
     CompanyListItem,
@@ -84,6 +85,7 @@ from apd.storage import (
     build_case_input_part_key,
     build_case_input_source_key,
     bytes32_to_hex,
+    decrypt_bytes,
     encrypt_bytes,
     hex_to_bytes32,
     session_scope,
@@ -149,6 +151,79 @@ def _check_batch_not_expired(session: Session, batch: UploadBatchModel, now: dat
                 )
             ],
         )
+
+
+def _has_org_business_access(actor: ActorPrincipal, now: datetime) -> bool:
+    """Return True when actor holds an active org-level OPERATOR/REVIEWER grant."""
+    for grant in actor.grants:
+        if grant.expires_at is not None:
+            exp = grant.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp <= now:
+                continue
+        if (
+            grant.role in {RoleCode.OPERATOR, RoleCode.REVIEWER}
+            and grant.company_id is None
+            and not grant.batch_ids
+        ):
+            return True
+    return False
+
+
+def _has_org_reviewer_access(actor: ActorPrincipal, now: datetime) -> bool:
+    """Return True when actor holds an active org-level REVIEWER grant."""
+    for grant in actor.grants:
+        if grant.expires_at is not None:
+            exp = grant.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp <= now:
+                continue
+        if grant.role == RoleCode.REVIEWER and grant.company_id is None and not grant.batch_ids:
+            return True
+    return False
+
+
+def _has_active_role(actor: ActorPrincipal, role: RoleCode, now: datetime) -> bool:
+    for grant in actor.grants:
+        if grant.expires_at is not None:
+            exp = grant.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp <= now:
+                continue
+        if grant.role == role:
+            return True
+    return False
+
+
+def _authorized_batch_ids_for_read(actor: ActorPrincipal, now: datetime) -> list[uuid.UUID]:
+    ids: list[uuid.UUID] = []
+    seen: set[str] = set()
+    for grant in actor.grants:
+        if grant.expires_at is not None:
+            exp = grant.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp <= now:
+                continue
+        for raw_bid in grant.batch_ids:
+            if raw_bid in seen:
+                continue
+            try:
+                ids.append(uuid.UUID(raw_bid))
+                seen.add(raw_bid)
+            except ValueError:
+                continue
+    return sorted(ids, key=str)
+
+
+def _decode_filename(encryption_key: str | bytes, encrypted_blob: bytes) -> str | None:
+    try:
+        return decrypt_bytes(encryption_key, encrypted_blob).decode("utf-8")
+    except Exception:
+        return None
 
 
 def _authorized_company_ids_for_read(actor: ActorPrincipal, now: datetime) -> list[uuid.UUID]:
@@ -350,8 +425,13 @@ class IngestService:
 
         sort_field, descending = resolve_sort_spec("/companies", sort)
         now = datetime.now(UTC)
+        has_org_access = _has_org_business_access(actor, now)
         authorized_ids = _authorized_company_ids_for_read(actor, now)
-        auth_digest = sha256_hex(",".join(str(cid) for cid in authorized_ids).encode("utf-8"))
+        auth_digest = (
+            "org"
+            if has_org_access
+            else sha256_hex(",".join(str(cid) for cid in authorized_ids).encode("utf-8"))
+        )
         binding = {
             "sub": actor.user_id,
             "auth": auth_digest,
@@ -375,11 +455,13 @@ class IngestService:
                 last_val = str(last_val_raw)
             cursor_tuple = (last_val, last_id_raw)
 
-        if not authorized_ids:
+        if not has_org_access and not authorized_ids:
             return [], PaginationMeta(next_cursor=None, has_more=False, limit=limit)
 
         with session_scope(self._session_factory) as session:
-            stmt = sa.select(CompanyModel).where(CompanyModel.id.in_(authorized_ids))
+            stmt = sa.select(CompanyModel)
+            if not has_org_access:
+                stmt = stmt.where(CompanyModel.id.in_(authorized_ids))
             if created_from is not None:
                 stmt = stmt.where(CompanyModel.created_at >= created_from)
             if created_to is not None:
@@ -658,6 +740,248 @@ class IngestService:
             return ServiceResult(data=data, sensitive=is_sensitive)
 
     # ------------------------------------------------------------------
+    # 2b. GET /batches
+    # ------------------------------------------------------------------
+
+    def _build_batch_doc_items(
+        self, session: Session, batch_id: uuid.UUID
+    ) -> list[BatchDocumentDetailItem]:
+        docs = session.execute(
+            sa.select(DocumentModel)
+            .where(DocumentModel.batch_id == batch_id)
+            .order_by(DocumentModel.created_at.asc(), DocumentModel.id.asc())
+        ).scalars().all()
+        doc_items: list[BatchDocumentDetailItem] = []
+        for doc in docs:
+            parts = session.execute(
+                sa.select(UploadPartModel.part_no)
+                .where(UploadPartModel.doc_id == doc.id)
+                .order_by(UploadPartModel.part_no.asc())
+            ).scalars().all()
+            latest_job = session.execute(
+                sa.select(ParseJobModel.task_id)
+                .where(ParseJobModel.doc_id == doc.id)
+                .order_by(ParseJobModel.created_at.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            doc_items.append(
+                BatchDocumentDetailItem(
+                    doc_id=str(doc.id),
+                    client_ref=doc.client_ref,
+                    filename=_decode_filename(self._settings.encryption_key, doc.filename_enc),
+                    media_type=doc.media_type,
+                    size_bytes=doc.size_bytes,
+                    part_count=doc.part_count,
+                    upload_status=DocumentUploadStatus(doc.upload_status),
+                    received_parts=[int(p) for p in parts],
+                    task_id=str(latest_job) if latest_job else None,
+                )
+            )
+        return doc_items
+
+    def list_batches(
+        self,
+        actor: ActorPrincipal,
+        *,
+        company_id: str | None = None,
+        status: BatchStatus | None = None,
+        sensitivity_level: SensitivityLevel | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+        sort: str | None = None,
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
+    ) -> tuple[list[BatchListItem], PaginationMeta]:
+        """List upload batches visible to the actor with resumable document progress."""
+        if limit < 1 or limit > 100:
+            raise ApdContractError(ErrorCode.REQ_INVALID, "limit must be between 1 and 100")
+
+        sort_field, descending = resolve_sort_spec("/batches", sort)
+        now = datetime.now(UTC)
+        actor_uuid = _parse_uuid(actor.user_id, field="user_id")
+
+        company_uuid: uuid.UUID | None = None
+        if company_id is not None:
+            company_uuid = _parse_uuid(company_id, scope=ErrorScope.REQUEST, field="company_id")
+            require_authorized(
+                actor,
+                AccessContext(
+                    permission=Permission.COMPANY_DATA_READ,
+                    company_id=str(company_uuid),
+                    resource_id=str(company_uuid),
+                ),
+            )
+
+        has_org_company_access = _has_org_business_access(actor, now)
+        has_org_reviewer = _has_org_reviewer_access(actor, now)
+        has_op_role = _has_active_role(actor, RoleCode.OPERATOR, now)
+        authorized_company_ids = _authorized_company_ids_for_read(actor, now)
+        authorized_batch_ids = _authorized_batch_ids_for_read(actor, now)
+
+        if (
+            company_uuid is None
+            and not has_org_company_access
+            and not authorized_company_ids
+            and not authorized_batch_ids
+        ):
+            if _has_active_role(actor, RoleCode.ADMIN, now):
+                raise ApdContractError(
+                    ErrorCode.AUTH_FORBIDDEN, "ADMIN cannot read customer upload batches"
+                )
+            return [], PaginationMeta(next_cursor=None, has_more=False, limit=limit)
+
+        auth_parts = [
+            "org"
+            if has_org_company_access
+            else ",".join(str(cid) for cid in authorized_company_ids),
+            "org_rev" if has_org_reviewer else "",
+            "op" if has_op_role else "",
+            ",".join(str(bid) for bid in authorized_batch_ids),
+        ]
+        auth_digest = sha256_hex("|".join(auth_parts).encode("utf-8"))
+        binding = {
+            "sub": actor.user_id,
+            "auth": auth_digest,
+            "cid": str(company_uuid) if company_uuid else None,
+            "st": status.value if status else None,
+            "sens": sensitivity_level.value if sensitivity_level else None,
+            "sort": f"{'-' if descending else ''}{sort_field}",
+            "cf": created_from.isoformat() if created_from else None,
+            "ct": created_to.isoformat() if created_to else None,
+        }
+
+        cursor_tuple: tuple[Any, str] | None = None
+        if cursor is not None:
+            decoded = verify_pagination_cursor(
+                self._settings.hmac_key,
+                cursor,
+                expected_binding=binding,
+            )
+            last_val_raw = decoded.get("lv")
+            last_id_raw = str(decoded.get("lid") or "")
+            if last_val_raw is None or not last_id_raw:
+                raise ApdContractError(ErrorCode.REQ_INVALID, "Invalid cursor payload")
+            last_val: Any
+            if sort_field == "created_at":
+                try:
+                    last_val = datetime.fromisoformat(str(last_val_raw))
+                except ValueError as exc:
+                    raise ApdContractError(
+                        ErrorCode.REQ_INVALID, "Invalid cursor timestamp"
+                    ) from exc
+            else:
+                last_val = str(last_val_raw)
+            cursor_tuple = (last_val, last_id_raw)
+
+        auth_clauses: list[sa.ColumnElement[bool]] = []
+        if has_org_company_access:
+            auth_clauses.append(UploadBatchModel.company_id.is_not(None))
+        elif authorized_company_ids:
+            auth_clauses.append(UploadBatchModel.company_id.in_(authorized_company_ids))
+        if has_org_reviewer:
+            auth_clauses.append(UploadBatchModel.company_id.is_(None))
+        elif has_op_role:
+            auth_clauses.append(
+                sa.and_(
+                    UploadBatchModel.company_id.is_(None),
+                    UploadBatchModel.uploaded_by == actor_uuid,
+                )
+            )
+        if authorized_batch_ids:
+            auth_clauses.append(UploadBatchModel.id.in_(authorized_batch_ids))
+
+        if not auth_clauses:
+            return [], PaginationMeta(next_cursor=None, has_more=False, limit=limit)
+
+        with session_scope(self._session_factory) as session:
+            stmt = sa.select(UploadBatchModel).where(sa.or_(*auth_clauses))
+            if company_uuid is not None:
+                stmt = stmt.where(UploadBatchModel.company_id == company_uuid)
+            if status is not None:
+                stmt = stmt.where(UploadBatchModel.status == status.value)
+            if sensitivity_level is not None:
+                stmt = stmt.where(UploadBatchModel.sensitivity_level == sensitivity_level.value)
+            if created_from is not None:
+                stmt = stmt.where(UploadBatchModel.created_at >= created_from)
+            if created_to is not None:
+                stmt = stmt.where(UploadBatchModel.created_at < created_to)
+
+            sort_col: Any = (
+                UploadBatchModel.created_at
+                if sort_field == "created_at"
+                else UploadBatchModel.status
+            )
+            if cursor_tuple is not None:
+                last_val, last_id_str = cursor_tuple
+                last_uuid = _parse_uuid(last_id_str, field="cursor")
+                if descending:
+                    stmt = stmt.where(
+                        sa.or_(
+                            sort_col < last_val,
+                            sa.and_(sort_col == last_val, UploadBatchModel.id < last_uuid),
+                        )
+                    )
+                else:
+                    stmt = stmt.where(
+                        sa.or_(
+                            sort_col > last_val,
+                            sa.and_(sort_col == last_val, UploadBatchModel.id > last_uuid),
+                        )
+                    )
+
+            order_cols = (
+                (sort_col.desc(), UploadBatchModel.id.desc())
+                if descending
+                else (sort_col.asc(), UploadBatchModel.id.asc())
+            )
+            rows = session.execute(stmt.order_by(*order_cols).limit(limit + 1)).scalars().all()
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+
+            items: list[BatchListItem] = []
+            for batch in page_rows:
+                doc_items = self._build_batch_doc_items(session, batch.id)
+                ready_count = sum(
+                    1 for d in doc_items if d.upload_status == DocumentUploadStatus.READY
+                )
+                uploaded_parts = sum(len(d.received_parts) for d in doc_items)
+                total_parts = sum(d.part_count for d in doc_items)
+                items.append(
+                    BatchListItem(
+                        batch_id=str(batch.id),
+                        company_id=str(batch.company_id) if batch.company_id else None,
+                        uploaded_by=str(batch.uploaded_by),
+                        part_size_bytes=self._settings.upload_part_bytes,
+                        binding_revision=batch.binding_revision,
+                        resolution=BatchResolutionView.model_validate(batch.resolution),
+                        sensitivity_level=SensitivityLevel(batch.sensitivity_level),
+                        status=BatchStatus(batch.status),
+                        document_count=len(doc_items),
+                        ready_document_count=ready_count,
+                        uploaded_parts_count=uploaded_parts,
+                        total_parts_count=total_parts,
+                        created_at=batch.created_at,
+                        sealed_at=batch.sealed_at,
+                        expires_at=batch.expires_at,
+                        documents=doc_items,
+                    )
+                )
+
+            next_cursor: str | None = None
+            if has_more and page_rows:
+                last_row = page_rows[-1]
+                lv = (
+                    last_row.created_at.isoformat()
+                    if sort_field == "created_at"
+                    else last_row.status
+                )
+                next_cursor = sign_pagination_cursor(
+                    self._settings.hmac_key,
+                    {**binding, "lv": lv, "lid": str(last_row.id)},
+                )
+            return items, PaginationMeta(next_cursor=next_cursor, has_more=has_more, limit=limit)
+
+    # ------------------------------------------------------------------
     # 5. GET /batches/{batch_id}
     # ------------------------------------------------------------------
 
@@ -685,45 +1009,20 @@ class IngestService:
                 ),
             )
 
-            docs = session.execute(
-                sa.select(DocumentModel)
-                .where(DocumentModel.batch_id == batch.id)
-                .order_by(DocumentModel.created_at.asc(), DocumentModel.id.asc())
-            ).scalars().all()
-
-            doc_items: list[BatchDocumentDetailItem] = []
-            for doc in docs:
-                parts = session.execute(
-                    sa.select(UploadPartModel.part_no)
-                    .where(UploadPartModel.doc_id == doc.id)
-                    .order_by(UploadPartModel.part_no.asc())
-                ).scalars().all()
-                latest_job = session.execute(
-                    sa.select(ParseJobModel.task_id)
-                    .where(ParseJobModel.doc_id == doc.id)
-                    .order_by(ParseJobModel.created_at.desc())
-                    .limit(1)
-                ).scalar_one_or_none()
-                doc_items.append(
-                    BatchDocumentDetailItem(
-                        doc_id=str(doc.id),
-                        client_ref=doc.client_ref,
-                        media_type=doc.media_type,
-                        size_bytes=doc.size_bytes,
-                        part_count=doc.part_count,
-                        upload_status=DocumentUploadStatus(doc.upload_status),
-                        received_parts=[int(p) for p in parts],
-                        task_id=str(latest_job) if latest_job else None,
-                    )
-                )
+            doc_items = self._build_batch_doc_items(session, batch.id)
 
             data = BatchDetailData(
                 batch_id=str(batch.id),
                 company_id=str(batch.company_id) if batch.company_id else None,
+                uploaded_by=str(batch.uploaded_by),
+                part_size_bytes=self._settings.upload_part_bytes,
                 binding_revision=batch.binding_revision,
                 resolution=BatchResolutionView.model_validate(batch.resolution),
                 sensitivity_level=SensitivityLevel(batch.sensitivity_level),
                 status=BatchStatus(batch.status),
+                created_at=batch.created_at,
+                sealed_at=batch.sealed_at,
+                expires_at=batch.expires_at,
                 documents=doc_items,
             )
             return ServiceResult(

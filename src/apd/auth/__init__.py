@@ -37,6 +37,8 @@ from apd.auth.service import (
     LoginRequest,
     RefreshRequest,
     RevokeRoleRequest,
+    UpdateRoleGrantRequest,
+    build_me_payload,
 )
 from apd.auth.tokens import JwtService, TokenClaims
 
@@ -57,8 +59,10 @@ __all__ = [
     "RefreshRequest",
     "RevokeRoleRequest",
     "TokenClaims",
+    "UpdateRoleGrantRequest",
     "auth_router",
     "authorize_and_audit",
+    "build_me_payload",
     "decode_signed_cursor",
     "encode_signed_cursor",
     "error_response",
