@@ -504,12 +504,14 @@ export function Traces({ active, tracing, zoomSignature, expanded }: {
       const color = warning ? "#e77c2a" : "#315fff";
       const clippedY = clippedTop || clippedBottom;
       return <motion.g key={active.field_id + ":" + index} animate={{ opacity: tracing == null || tracing === index ? 1 : 0.2 }}>
-        <motion.path d={curve} stroke={color} fill="none"
-          strokeDasharray={clippedY ? "5 4" : undefined}
-          initial={{ pathLength: 0, strokeWidth: 1.6 }}
-          animate={{ pathLength: 1, strokeWidth: tracing === index ? 3 : 1.6 }}
-          transition={{ ...spring, stiffness: 195, damping: 25, pathLength: { duration: 0.66, delay: index * 0.08 } }}
-          opacity={warning ? 0.74 : 0.66} />
+        {clippedY
+          ? <path d={curve} stroke={color} fill="none" strokeDasharray="5 4"
+              strokeWidth={tracing === index ? 3 : 1.6} opacity={warning ? 0.74 : 0.66} />
+          : <motion.path d={curve} stroke={color} fill="none"
+              initial={{ pathLength: 0, strokeWidth: 1.6 }}
+              animate={{ pathLength: 1, strokeWidth: tracing === index ? 3 : 1.6 }}
+              transition={{ ...spring, stiffness: 195, damping: 25, pathLength: { duration: 0.66, delay: index * 0.08 } }}
+              opacity={warning ? 0.74 : 0.66} />}
         {!reduced && <circle r="3" fill={color}>
           <animateMotion dur="2.8s" begin={-index * 0.66 + "s"} path={curve} repeatCount="indefinite" />
         </circle>}
