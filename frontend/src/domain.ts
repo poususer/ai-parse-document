@@ -339,3 +339,66 @@ export function taskDestination(task: Snapshot) {
     case "LLM_EVAL": return task.task_id;
   }
 }
+
+export type ZoomPreset = "fit-page" | "fit-width" | "125" | "150" | "200";
+export type ZoomMode = ZoomPreset | "custom";
+export const ZOOM_MIN_SCALE = 0.5;
+export const ZOOM_MAX_SCALE = 2.5;
+
+export function clampZoomScale(scale: number, minScale = ZOOM_MIN_SCALE, maxScale = ZOOM_MAX_SCALE) {
+  if (!Number.isFinite(scale)) return 1;
+  return Math.round(Math.min(maxScale, Math.max(minScale, scale)) * 100) / 100;
+}
+
+export function zoomScaleForPreset(
+  preset: ZoomPreset,
+  viewport: { width: number; height: number },
+  sheet: { width: number; height: number },
+) {
+  switch (preset) {
+    case "125": return 1.25;
+    case "150": return 1.5;
+    case "200": return 2;
+    case "fit-width": return 1;
+    case "fit-page": {
+      if (viewport.width <= 0 || viewport.height <= 0 || sheet.width <= 0 || sheet.height <= 0) return 0.78;
+      const ratio = (viewport.height * sheet.width) / (viewport.width * sheet.height);
+      return Math.max(0.35, Math.min(1, ratio));
+    }
+  }
+}
+
+export function previewDpi(options: { scale: number; expanded?: boolean; fullscreen?: boolean }): 240 | 300 {
+  if (options.fullscreen || options.expanded || Math.round(options.scale * 100) >= 150) return 300;
+  return 240;
+}
+
+export interface TraceAnchor {
+  x: number;
+  y: number;
+  clippedTop: boolean;
+  clippedBottom: boolean;
+  clippedRight: boolean;
+}
+
+export function clampTraceAnchor(
+  paperRect: { left: number; right: number; top: number; height: number },
+  viewportRect: { left: number; right: number; top: number; bottom: number },
+  pctRect: { yPct: number; hPct: number },
+  padding = 10,
+): TraceAnchor {
+  const rawY = paperRect.top + paperRect.height * (pctRect.yPct + pctRect.hPct / 2) / 100;
+  const minY = viewportRect.top + padding;
+  const maxY = Math.max(minY, viewportRect.bottom - padding);
+  const y = Math.min(maxY, Math.max(minY, rawY));
+  const minX = viewportRect.left;
+  const maxX = Math.max(minX, viewportRect.right);
+  const x = Math.min(maxX, Math.max(minX, paperRect.right));
+  return {
+    x,
+    y,
+    clippedTop: rawY < minY - 0.5,
+    clippedBottom: rawY > maxY + 0.5,
+    clippedRight: paperRect.right > maxX + 1,
+  };
+}

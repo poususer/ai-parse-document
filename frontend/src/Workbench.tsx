@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
-import { ArrowRight, ChevronDown, CircleAlert, Eye, FileText, ListFilter, Maximize2, Pencil, ScanLine, Sparkles, Stamp } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { ArrowRight, ChevronDown, CircleAlert, Eye, FileText, ListFilter, Maximize2, PanelLeftClose, PanelLeftOpen, Pencil, ScanLine, Sparkles, Stamp } from "lucide-react";
 import { get, list, pages, type User } from "./api";
 import { applicationPaths, defaultItems, formatBusinessValue, geometry, hasResult, order, pendingTask, redAlerts, sources,
   type Company, type Field, type Fill, type Located, type Mapping, type Preview, type Report, type Task, type Template } from "./domain";
 import { Button, Dialog, Loading, useSelection, Stepper, percent, rise, safeText, statusText, useData } from "./ui";
-import { Clip, Folder, Page, Traces } from "./Paper";
+import { Clip, Folder, Page, Traces, useSheetViewport, ZoomControls } from "./Paper";
 import { profilePaths, ReviewPanel, type Panel } from "./ReviewPanel";
 import { Progress } from "./Tasks";
 import { fieldName, templateName } from "./mapping";
@@ -54,6 +54,9 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
   const [page, setPage] = useState(0);
   const [source, setSource] = useState(0);
   const [tracing, setTracing] = useState<number | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const selectOriginRef = useRef<"panel" | "paper">("panel");
+  const reduced = useReducedMotion();
   const result = useData(id, async () => {
     const task = id ? await get<Fill>("/fill-tasks/" + id) : null;
     return { task, book: task && hasResult(task.status) ? await loadBook(task) : null };
@@ -64,14 +67,49 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
   const fields = book?.fields ?? [];
   const field = focus ? fields.find(f => f.field_id === focus) : page ? fields.find(f => f.page === page) : fields[0];
   const sheet = book?.sheets.find(p => p.page === (page || field?.page)) ?? book?.sheets[0];
+  const viewport = useSheetViewport(sheet, { initialPreset: "fit-width", expanded });
   const index = field ? fields.indexOf(field) : -1;
   const evidence = field ? sources(field) : [];
   const defaults = defaultItems(fields);
   const alerts = book ? redAlerts(book.task, book.report, fields) : [];
   const heading = formatBusinessValue(field?.output_value ?? null);
-  const select = (next: Located) => {
+  const select = (next: Located, origin: "panel" | "paper" = "panel") => {
+    selectOriginRef.current = origin;
     setTracing(null); setFocus(next.field_id); setPage(next.page); setPanel(null);
   };
+  const selectFromPaper = (next: Located) => select(next, "paper");
+  useEffect(() => {
+    if (!sheet) return;
+    const raf = window.requestAnimationFrame(() => {
+      const vp = viewport.viewportRef.current;
+      if (!vp) return;
+      if (!field?.pct_rect || field.page !== sheet.page) {
+        vp.scrollTo({ left: 0, top: 0, behavior: reduced ? "auto" : "smooth" });
+        return;
+      }
+      const paper = vp.querySelector<HTMLElement>(".paper");
+      if (!paper) return;
+      const vpRect = vp.getBoundingClientRect();
+      const paperRect = paper.getBoundingClientRect();
+      if (vpRect.width <= 0 || vpRect.height <= 0 || paperRect.width <= 0 || paperRect.height <= 0) return;
+      const rect = field.pct_rect;
+      const cx = paperRect.left + paperRect.width * (rect.xPct + rect.wPct / 2) / 100;
+      const cy = paperRect.top + paperRect.height * (rect.yPct + rect.hPct / 2) / 100;
+      if (selectOriginRef.current === "paper") {
+        const margin = 36;
+        if (cx >= vpRect.left + margin && cx <= vpRect.right - margin &&
+          cy >= vpRect.top + margin && cy <= vpRect.bottom - margin) return;
+      }
+      const targetLeft = vp.scrollLeft + (cx - vpRect.left) - vp.clientWidth / 2;
+      const targetTop = vp.scrollTop + (cy - vpRect.top) - vp.clientHeight / 2;
+      vp.scrollTo({
+        left: Math.max(0, targetLeft),
+        top: Math.max(0, targetTop),
+        behavior: reduced ? "auto" : "smooth",
+      });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [field?.field_id, sheet?.page, reduced, viewport.viewportRef]);
   const upload = user.capabilities.can_upload_batch ? () => intake(task?.company_id ?? "", task?.template_id) : undefined;
   const hasApplication = !!book && (applicationPaths(book.maps).length > 0 || Object.keys(book.task.application ?? {}).length > 0);
   const resolve = (item: Located) => {
@@ -112,19 +150,48 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
       {task && pendingTask(task.status) ? <Progress id={id} done={reload} cancel={user.roles.includes("OPERATOR")} />
         : <><h2>{task ? statusText(task.status) : "尚无填表任务"}</h2>
           {operator && <Button className="primary" onClick={() => intake()}>新建填表</Button>}</>}
-    </div> : <div className="stage">
+    </div> : <div className={"stage workbench" + (expanded ? " expanded" : "")}>
       <section className="desk" aria-label="申请书稿面">
-        {sheet ? <motion.div className="stack" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-          style={{ width: `min(73%, calc((100dvh - var(--bar) - 17vh) * ${sheet.width / sheet.height}), 660px)` }}>
-          <Folder /><Page path={book.path} sheet={sheet} fields={fields} active={field} select={select} /><Clip />
-        </motion.div> : <h2>暂无可预览成品</h2>}
+        {sheet && <div className="desk-toolbar">
+          <ZoomControls
+            zoomMode={viewport.zoomMode}
+            zoomPercent={viewport.zoomPercent}
+            dpi={viewport.dpi}
+            onSelect={viewport.selectPreset}
+          />
+          <div className="desk-actions">
+            <Button className="light compact" aria-pressed={expanded}
+              onClick={() => setExpanded(prev => !prev)}
+              title={expanded ? "还原默认分栏比例" : "展开左栏看超密表格"}>
+              {expanded ? <PanelLeftClose /> : <PanelLeftOpen />}
+              {expanded ? "还原分栏" : "展开大图"}
+            </Button>
+            <Button className="light compact" title="全屏放大查看" onClick={() => setPanel("zoom")}>
+              <Maximize2 />全屏
+            </Button>
+          </div>
+        </div>}
+        {sheet ? <div
+          {...viewport.viewportProps}
+          className={"desk-viewport" + (viewport.pannable ? " pannable" : "") + (viewport.dragging ? " dragging" : "")}>
+          <motion.div className="stack" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+            style={viewport.paperWidth ? { width: viewport.paperWidth } : undefined}>
+            <Folder />
+            <Page path={book.path} sheet={sheet} fields={fields} active={field}
+              select={selectFromPaper} dpi={viewport.dpi} />
+            <Clip />
+          </motion.div>
+        </div> : <h2>暂无可预览成品</h2>}
         <div className="dock">
-          {sheet && <><Stepper unit="页" index={book.sheets.indexOf(sheet)} count={book.sheets.length}
-            onChange={i => { setFocus(""); setPage(book.sheets[i]!.page); setTracing(null); }} />
-            <Button title="放大查看稿面" onClick={() => setPanel("zoom")}><Maximize2 /></Button></>}
+          {sheet && <>
+            <Stepper unit="页" index={book.sheets.indexOf(sheet)} count={book.sheets.length}
+              onChange={i => { selectOriginRef.current = "panel"; setFocus(""); setPage(book.sheets[i]!.page); setTracing(null); }} />
+            {viewport.pannable && <span className="desk-hint">拖移平移 · Ctrl+滚轮缩放</span>}
+          </>}
           <Button className="catalog" onClick={() => setPanel("catalog")}><ListFilter />全部 {fields.length} 域<ChevronDown /></Button>
         </div>
       </section>
+      <div className="trace-gutter" aria-hidden="true" />
       <section className="reading">
         <div className="row spread">
           <Button className="eyebrow" onClick={() => setPanel("catalog")}><ScanLine />重点复核<ChevronDown /></Button>
@@ -173,7 +240,8 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
           </div>
         </>}
       </section>
-      {sheet && field?.pct_rect && <Traces active={field} tracing={tracing} />}
+      {sheet && field?.pct_rect && <Traces active={field} tracing={tracing}
+        zoomSignature={viewport.paperWidth ?? viewport.zoomPercent} expanded={expanded} />}
     </div>}
     <AnimatePresence>
       {panel === "tasks" ? <Dialog key="tasks" title="填表任务" close={() => setPanel(null)}>

@@ -218,3 +218,282 @@
     & .archive .desk { padding-left: 4%; }
   }
 }
+
+.studio {
+  & .stage.workbench {
+    grid-template-columns: minmax(0, 57fr) minmax(44px, 7fr) minmax(300px, 36fr);
+    height: calc(100dvh - var(--bar));
+    min-height: 0;
+    align-items: stretch;
+    overflow: hidden;
+
+    &.expanded {
+      grid-template-columns: minmax(0, 76fr) minmax(24px, 4fr) minmax(230px, 20fr);
+      & .reading {
+        max-width: none;
+        padding-right: clamp(12px, 1.5vw, 22px);
+        & .focus { margin: 14px 0; }
+        & .focus h2 { font-size: clamp(20px, 1.8vw, 30px); }
+        & .slip { padding: 10px 12px; gap: 9px; min-height: 54px; }
+        & .slip .seal { display: none; }
+        & .decision { margin-top: 14px; gap: 9px; }
+        & .decision .btn { height: 42px; font-size: 13px; padding: 0 12px; }
+      }
+    }
+
+    & .desk {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: flex-start;
+      gap: 10px;
+      padding: 10px 0 18px clamp(16px, 2.2vw, 34px);
+      height: 100%;
+      min-height: 0;
+      min-width: 0;
+    }
+
+    & .desk-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 2px 2px 0;
+      flex-shrink: 0;
+    }
+
+    & .desk-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      & .btn.compact {
+        min-height: 34px;
+        padding: 0 12px;
+        border-radius: 10px;
+        font-size: 12px;
+        gap: 6px;
+      }
+      & .btn.compact[aria-pressed=true] {
+        background: var(--ink);
+        color: white;
+      }
+    }
+
+    & .desk-viewport {
+      flex: 1;
+      min-height: 0;
+      min-width: 0;
+      overflow: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      display: flex;
+      align-items: flex-start;
+      padding: 36px 22px 32px 62px;
+      border-radius: 18px;
+      background: #e7ebf273;
+      box-shadow: inset 0 1px 2px #18274912;
+      &.pannable { cursor: grab; }
+      &.dragging { cursor: grabbing; user-select: none; }
+    }
+
+    & .stack {
+      width: 100%;
+      min-width: 0;
+      max-width: none;
+      flex: 0 0 auto;
+      margin: auto;
+    }
+
+    & .folder {
+      inset: -1.5% 0 -2% -7.5%;
+      transform: rotate(-4deg);
+    }
+
+    & .dock {
+      align-self: center;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    & .trace-gutter { min-width: 0; }
+
+    & .reading {
+      width: 100%;
+      max-width: 480px;
+      justify-self: center;
+      align-self: center;
+      margin: 0;
+      padding: 18px clamp(16px, 2.2vw, 34px) 24px 0;
+      max-height: 100%;
+      overflow-y: auto;
+      scrollbar-width: thin;
+    }
+
+    & .btn.hit[aria-pressed=true] {
+      outline: 2px solid var(--blue);
+      outline-offset: 1px;
+      background: #2e54ed1a;
+      box-shadow: 0 0 0 4px #2e54ed24;
+      z-index: 2;
+    }
+    & .btn.hit.danger[aria-pressed=true] {
+      outline-color: var(--red);
+      background: #b733231a;
+      box-shadow: 0 0 0 4px #b7332324;
+    }
+
+    & .lens {
+      left: 0;
+      right: 0;
+      height: 0;
+      border: 0;
+      background: transparent;
+      box-shadow: none;
+      padding: 0;
+      & strong { display: none; }
+      & span {
+        right: -8px;
+        width: 14px;
+        height: 14px;
+      }
+      &::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        height: 1.5px;
+        background: linear-gradient(90deg, transparent 0%, #2e54ed38 55%, #2e54edaa 100%);
+      }
+      &.alarm::before {
+        background: linear-gradient(90deg, transparent 0%, #b7332338 55%, #b73323aa 100%);
+      }
+      &.alarm span {
+        background: var(--red);
+        box-shadow: 0 0 0 5px #b7332326;
+      }
+    }
+
+    & .traces { z-index: 2; }
+  }
+
+  & .zoom-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  & .zoom-segments {
+    background: #e4e7ec;
+    border-radius: 11px;
+    padding: 3px;
+    gap: 2px;
+    & .btn {
+      flex: 0 0 auto;
+      min-height: 30px;
+      padding: 0 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    & [aria-pressed=true] {
+      background: white;
+      color: var(--blue);
+      box-shadow: var(--lift);
+    }
+  }
+
+  & .zoom-readout, & .dpi-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 8px;
+    background: #ffffffd6;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+
+  & .dpi-pill.hd {
+    background: #e6edff;
+    color: #2145bf;
+    border-color: #2e54ed33;
+  }
+
+  & .desk-hint {
+    font-size: 11px;
+    color: var(--muted);
+    padding: 0 6px;
+  }
+
+  & .leaf img.is-placeholder { opacity: .36; filter: blur(1px); }
+
+  & .raster-status, & .raster-retry {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 3;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: #172036cc;
+    color: white;
+    pointer-events: none;
+  }
+
+  & .raster-retry {
+    pointer-events: auto;
+    min-height: 30px;
+    background: #fff;
+    color: var(--ink);
+  }
+
+  & .proof-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  & .proof.proof-viewport {
+    display: flex;
+    align-items: flex-start;
+    max-height: 62dvh;
+    scrollbar-width: thin;
+    &.large { max-height: 68dvh; }
+    &.pannable { cursor: grab; }
+    &.dragging { cursor: grabbing; user-select: none; }
+    & > .proof-sheet { flex: 0 0 auto; width: 100%; max-width: none; margin: auto; }
+  }
+
+  @media (max-width: 1200px) {
+    & .desk-hint { display: none; }
+  }
+
+  @media (max-width: 800px) {
+    & .stage.workbench, & .stage.workbench.expanded {
+      grid-template-columns: minmax(0, 1fr);
+      height: auto;
+      overflow: visible;
+      & .desk {
+        height: auto;
+        padding: 0;
+      }
+      & .desk-viewport {
+        max-height: 68dvh;
+        padding: 20px 14px 20px 38px;
+      }
+      & .trace-gutter { display: none; }
+      & .reading {
+        max-width: min(100%, 510px);
+        max-height: none;
+        overflow: visible;
+        padding: 10px 0 40px;
+      }
+    }
+  }
+}

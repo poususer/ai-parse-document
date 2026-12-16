@@ -4,7 +4,7 @@ import { download, get, list, read, write } from "./api";
 import { applicationChanges, applicationPaths, correctionEvidence, correctionTarget, formatBusinessValue, sources,
   type Application, type Batch, type Mapping, type Task, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
 import type { Book } from "./Workbench";
-import { Page } from "./Paper";
+import { Page, useSheetViewport, ZoomControls } from "./Paper";
 import { fieldName, pathName, standardPaths, templateName } from "./mapping";
 import { Button, Choice, Dialog, Loading, Stepper, Switch, TextBox, percent, safeText, useData, useRequest } from "./ui";
 
@@ -105,9 +105,31 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
   if (panel === "edit" && field && task.company_id) return <Correction company={task.company_id}
     paths={profilePaths(field)} title={field.name} close={close} upload={upload} refill={() => refill({})} />;
   if (!sheets[page]) return null;
+  return <ProofDialog sheets={sheets} page={page} setPage={setPage} path={book.path}
+    fullscreen={panel === "zoom"} close={close} />;
+}
+
+function ProofDialog({ sheets, page, setPage, path, fullscreen, close }: {
+  sheets: Sheet[]; page: number; setPage: (page: number) => void; path: string; fullscreen: boolean; close: () => void;
+}) {
+  const sheet = sheets[page]!;
+  const viewport = useSheetViewport(sheet, { initialPreset: "fit-width", fullscreen });
   return <Dialog title="水印预览" close={close} wide>
-    <div className={"proof" + (panel === "zoom" ? " large" : "")}>
-      <Page sheet={sheets[page]} path={book.path} />
+    <div className="proof-toolbar">
+      <ZoomControls
+        zoomMode={viewport.zoomMode}
+        zoomPercent={viewport.zoomPercent}
+        dpi={viewport.dpi}
+        onSelect={viewport.selectPreset}
+      />
+      {viewport.pannable && <span className="desk-hint">拖移平移 · Ctrl+滚轮缩放</span>}
+    </div>
+    <div
+      {...viewport.viewportProps}
+      className={"proof" + (fullscreen ? " large" : "") + (viewport.pannable ? " pannable" : "") + (viewport.dragging ? " dragging" : "")}>
+      <div className="proof-sheet" style={viewport.paperWidth ? { width: viewport.paperWidth } : undefined}>
+        <Page sheet={sheet} path={path} dpi={viewport.dpi} />
+      </div>
     </div>
     <Stepper index={page} count={sheets.length} unit="页" onChange={setPage} />
   </Dialog>;

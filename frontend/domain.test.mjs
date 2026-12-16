@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, errorText } from "./src/api.ts";
 import { actionName, allowed, reasonLabel } from "./src/audit.ts";
-import { applicationChanges, applicationPaths, correctionTarget, grantPayload, invalidSelection, matchDocuments,
-  objectQuery, sampleNeedsReview, selectedItem, taskDestination } from "./src/domain.ts";
+import { applicationChanges, applicationPaths, clampTraceAnchor, clampZoomScale, correctionTarget, grantPayload, invalidSelection, matchDocuments,
+  objectQuery, previewDpi, sampleNeedsReview, selectedItem, taskDestination, zoomScaleForPreset } from "./src/domain.ts";
 import { auditTrack, canPromote, correctionEvidence, defaultItems, formatBusinessValue, geometry, latestSnapshot, progressUpdate, redAlerts, sources, taskPosition } from "./src/domain.ts";
 
 test("PDF rectangles use a bottom-left origin and the server's raster DPI", () => {
@@ -221,4 +221,54 @@ test("API issues retain backend detail and localize field references without lea
   assert.doesNotMatch(errorText(error), /123e4567|field_1/);
   assert.match(errorText(new ApiError(400,"REQ_INVALID","封包尚未完成")), /封包尚未完成/);
   assert.doesNotMatch(errorText(new ApiError(400,"REQ_INVALID",'{"message":"原始报文"}')), /原始报文/);
+});
+
+test("preview DPI upgrades to 300 at >=150% zoom, expanded split, or fullscreen modal", () => {
+  assert.equal(previewDpi({ scale: 0.78 }), 240);
+  assert.equal(previewDpi({ scale: 1 }), 240);
+  assert.equal(previewDpi({ scale: 1.25 }), 240);
+  assert.equal(previewDpi({ scale: 1.49 }), 240);
+  assert.equal(previewDpi({ scale: 1.496 }), 300);
+  assert.equal(previewDpi({ scale: 1.5 }), 300);
+  assert.equal(previewDpi({ scale: 2 }), 300);
+  assert.equal(previewDpi({ scale: 1, expanded: true }), 300);
+  assert.equal(previewDpi({ scale: 0.78, fullscreen: true }), 300);
+});
+
+test("zoom presets compute fit-page, fit-width and bounded wheel zoom scales", () => {
+  const sheet = { width: 1275, height: 1650 };
+  const vp = { width: 700, height: 740 };
+  const fitPage = zoomScaleForPreset("fit-page", vp, sheet);
+  assert.ok(Math.abs(vp.width * fitPage * (sheet.height / sheet.width) - vp.height) < 0.5);
+  assert.equal(zoomScaleForPreset("fit-width", vp, sheet), 1);
+  assert.equal(zoomScaleForPreset("125", vp, sheet), 1.25);
+  assert.equal(zoomScaleForPreset("150", vp, sheet), 1.5);
+  assert.equal(zoomScaleForPreset("200", vp, sheet), 2);
+  assert.equal(zoomScaleForPreset("fit-page", { width: 700, height: 1100 }, sheet), 1);
+  assert.equal(clampZoomScale(0.1), 0.5);
+  assert.equal(clampZoomScale(4.2), 2.5);
+  assert.equal(clampZoomScale(1.376), 1.38);
+  assert.equal(clampZoomScale(Number.NaN), 1);
+});
+
+test("trace anchors stay exact inside viewport and clamp gracefully to viewport edges when scrolled or zoomed", () => {
+  const vp = { left: 100, right: 800, top: 80, bottom: 780 };
+  const pct = { yPct: 50, hPct: 10 }; // center at 55%
+
+  const inside = clampTraceAnchor({ left: 140, right: 760, top: 100, height: 800 }, vp, pct);
+  assert.deepEqual(inside, { x: 760, y: 540, clippedTop: false, clippedBottom: false, clippedRight: false });
+
+  const scrolledAbove = clampTraceAnchor({ left: 140, right: 760, top: -500, height: 800 }, vp, pct);
+  assert.equal(scrolledAbove.y, 90);
+  assert.equal(scrolledAbove.clippedTop, true);
+  assert.equal(scrolledAbove.clippedBottom, false);
+
+  const scrolledBelow = clampTraceAnchor({ left: 140, right: 760, top: 600, height: 800 }, vp, pct);
+  assert.equal(scrolledBelow.y, 770);
+  assert.equal(scrolledBelow.clippedTop, false);
+  assert.equal(scrolledBelow.clippedBottom, true);
+
+  const zoomedWide = clampTraceAnchor({ left: 40, right: 1200, top: 100, height: 1000 }, vp, pct);
+  assert.equal(zoomedWide.x, 800);
+  assert.equal(zoomedWide.clippedRight, true);
 });
