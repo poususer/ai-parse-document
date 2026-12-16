@@ -118,12 +118,45 @@ export interface Located extends Field {
 export const pendingTask = (status: string) => status === "QUEUED" || status === "RUNNING";
 export const hasResult = (status: string) => status === "SUCCEEDED" || status === "PARTIAL_SUCCESS";
 
+function sourcePriority(source: Source): [number, number, number, number, number, string] {
+  const raw = (source.evidence_snippet ?? "").trim();
+  const isEmpty = raw ? 0 : 1;
+  const hasNoiseSep = /[|\n]/.test(raw) ? 1 : 0;
+  const kvMatch = raw.match(/^\s*([A-Za-z0-9\u4e00-\u9fff /.#&()'-]{2,60}?)\s*[:：]\s*(.+?)\s*$/);
+  const hasKvLabel = kvMatch ? 0 : 1;
+  const digitPrefixLabel = kvMatch && /^\d+\s+/.test(kvMatch[1]!.trim()) ? 1 : 0;
+  return [isEmpty, hasNoiseSep, hasKvLabel, digitPrefixLabel, raw.length, raw];
+}
+function isBetterSource(candidate: Source, current: Source) {
+  const a = sourcePriority(candidate);
+  const b = sourcePriority(current);
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]! < b[i]!) return true;
+    if (a[i]! > b[i]!) return false;
+  }
+  return false;
+}
 export function sources(field: Field) {
   const candidates = field.conflicts.flatMap(group => group.candidates);
-  const records = candidates.length ? candidates : field.evidence;
-  return records.filter((source, index) => index === records.findIndex(other =>
-    source.doc_id === other.doc_id && source.page === other.page && source.element_id === other.element_id &&
-    source.evidence_snippet === other.evidence_snippet && source.normalized_value === other.normalized_value));
+  const hasConflict = candidates.length > 0;
+  const records = hasConflict ? candidates : field.evidence;
+  const deduped: Source[] = [];
+  const indexByKey = new Map<string, number>();
+  for (const source of records) {
+    const elem = source.element_id ?? "";
+    const norm = hasConflict ? (source.normalized_value ?? "") : "";
+    const key = elem
+      ? `${source.doc_id}\0${source.page}\0${elem}\0${norm}`
+      : `${source.doc_id}\0${source.page}\0\0${source.evidence_snippet ?? ""}\0${norm}`;
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, deduped.length);
+      deduped.push(source);
+    } else if (isBetterSource(source, deduped[existingIdx]!)) {
+      deduped[existingIdx] = source;
+    }
+  }
+  return deduped;
 }
 export function order(field: Field) {
   if (field.conflicts.length) return 0;
@@ -279,6 +312,32 @@ export interface Batch {
   status: string; sensitivity_level: string; created_at: string; expires_at: string;
   resolution: { method: string; alert_level?: string };
   documents: BatchDocument[];
+}
+
+export interface DocumentLabel {
+  label: string;
+  fullName: string;
+}
+export function buildDocumentLabels(documents: Pick<BatchDocument, "doc_id" | "filename">[]) {
+  const parsed: { doc_id: string; fullName: string; stem: string; short: string }[] = [];
+  const shortCounts = new Map<string, number>();
+  for (const doc of documents) {
+    if (!doc.doc_id || !doc.filename) continue;
+    const fullName = safeDisplayText(doc.filename).trim();
+    if (!fullName) continue;
+    const stem = fullName.replace(/\.[a-z0-9]{1,8}$/i, "").trim() || fullName;
+    const splitMatch = stem.match(/^.+?(?:——|--)\s*(.+)$/);
+    const tail = splitMatch?.[1]?.trim() ?? "";
+    const short = tail.length >= 2 ? tail : stem;
+    parsed.push({ doc_id: doc.doc_id, fullName, stem, short });
+    shortCounts.set(short, (shortCounts.get(short) ?? 0) + 1);
+  }
+  const labels: Record<string, DocumentLabel> = {};
+  for (const item of parsed) {
+    const useShort = (shortCounts.get(item.short) ?? 0) === 1;
+    labels[item.doc_id] = { label: useShort ? item.short : item.stem, fullName: item.fullName };
+  }
+  return labels;
 }
 
 export function matchDocuments(documents: BatchDocument[], files: Pick<File, "name" | "size">[]) {

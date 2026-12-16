@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -1727,6 +1728,80 @@ def _extract_document_candidates(
                             )
 
 
+def evidence_snippet_priority_key(
+    snippet: str | None,
+) -> tuple[int, int, int, int, int, str]:
+    """Rank evidence snippets: prefer clean, labeled, compact text without address noise."""
+    cleaned = (snippet or "").strip()
+    is_empty = 0 if cleaned else 1
+    has_noise_sep = 1 if ("|" in cleaned or "\n" in cleaned) else 0
+    kv = _KEY_VALUE_RE.match(cleaned)
+    has_kv_label = 0 if kv else 1
+    digit_prefix_label = 1 if (kv and re.match(r"^\d+\s+", kv.group(1).strip())) else 0
+    return (is_empty, has_noise_sep, has_kv_label, digit_prefix_label, len(cleaned), cleaned)
+
+
+def deduplicate_evidence_refs(refs: Iterable[EvidenceRef]) -> list[EvidenceRef]:
+    """Deduplicate EvidenceRefs sharing (doc_id, page, element_id), keeping cleanest snippet."""
+    deduped: list[EvidenceRef] = []
+    index_by_key: dict[tuple[object, ...], int] = {}
+    for ev in refs:
+        elem_id = ev.element_id
+        key: tuple[object, ...] = (
+            (ev.doc_id, ev.page, elem_id)
+            if elem_id
+            else (ev.doc_id, ev.page, None, ev.evidence_snippet)
+        )
+        existing_idx = index_by_key.get(key)
+        if existing_idx is None:
+            index_by_key[key] = len(deduped)
+            deduped.append(ev)
+        elif evidence_snippet_priority_key(ev.evidence_snippet) < evidence_snippet_priority_key(
+            deduped[existing_idx].evidence_snippet
+        ):
+            deduped[existing_idx] = ev
+    return deduped
+
+
+def _candidate_dedup_priority(cand: ExtractedCandidate) -> tuple[object, ...]:
+    return (
+        0 if cand.mrz_verified else 1,
+        0 if cand.soft_validation_passed else 1,
+        0 if not cand.hard_check_failed else 1,
+        -cand.recognition_quality,
+        -cand.amendment_order,
+        0 if cand.evidence.match_method == MatchMethod.EXACT else 1,
+        evidence_snippet_priority_key(cand.evidence.evidence_snippet),
+    )
+
+
+def _deduplicate_candidates(candidates: list[ExtractedCandidate]) -> list[ExtractedCandidate]:
+    """Deduplicate same-element candidates for the same field_path and normalized_value."""
+    deduped: list[ExtractedCandidate] = []
+    index_by_key: dict[tuple[object, ...], int] = {}
+    for cand in candidates:
+        elem_id = cand.evidence.element_id
+        key: tuple[object, ...] = (
+            (cand.field_path, cand.doc_id, cand.page, elem_id, cand.normalized_value)
+            if elem_id
+            else (
+                cand.field_path,
+                cand.doc_id,
+                cand.page,
+                None,
+                cand.normalized_value,
+                cand.evidence.evidence_snippet,
+            )
+        )
+        existing_idx = index_by_key.get(key)
+        if existing_idx is None:
+            index_by_key[key] = len(deduped)
+            deduped.append(cand)
+        elif _candidate_dedup_priority(cand) < _candidate_dedup_priority(deduped[existing_idx]):
+            deduped[existing_idx] = cand
+    return deduped
+
+
 def extract_batch_candidates(
     ir_pairs: list[tuple[IRRef, ParseIR]],
     as_of_date: date,
@@ -1736,4 +1811,5 @@ def extract_batch_candidates(
     linker = _PersonLinker()
     for ir_ref, ir in ir_pairs:
         _extract_document_candidates(ir, ir_ref, as_of_date, linker, result)
+    result.candidates = _deduplicate_candidates(result.candidates)
     return result

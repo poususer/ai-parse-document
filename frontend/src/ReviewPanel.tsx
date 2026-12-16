@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { Check, Circle, Download, ShieldAlert } from "lucide-react";
 import { download, get, list, read, write } from "./api";
-import { applicationChanges, applicationPaths, correctionEvidence, correctionTarget, formatBusinessValue, sources,
-  type Application, type Batch, type Mapping, type Task, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
+import { applicationChanges, applicationPaths, buildDocumentLabels, correctionEvidence, correctionTarget, formatBusinessValue, sources,
+  type Application, type Batch, type DocumentLabel, type Mapping, type Task, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
 import type { Book } from "./Workbench";
 import { Page, useSheetViewport, ZoomControls } from "./Paper";
 import { fieldName, pathName, standardPaths, templateName } from "./mapping";
@@ -52,8 +52,11 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
     <h3>异文 · {report.conflicts.length} 组</h3>
     {report.conflicts.map((group,i) => <div className="notice" key={i}>
       <strong>{pathName(group.field_path)} · 采纳 {formatBusinessValue(group.selected_value)}</strong>
-      {group.candidates.map((item,j) => <p key={j} className={item.normalized_value !== group.selected_value ? "warn" : ""}>
-        第 {item.page} 页 · {formatBusinessValue(item.normalized_value ?? item.evidence_snippet)}</p>)}
+      {group.candidates.map((item,j) => {
+        const doc = book.docLabels[item.doc_id];
+        return <p key={j} className={item.normalized_value !== group.selected_value ? "warn" : ""} title={doc?.fullName}>
+          {doc ? `${doc.label} · ` : ""}第 {item.page} 页 · {formatBusinessValue(item.normalized_value ?? item.evidence_snippet)}</p>;
+      })}
     </div>)}
   </Dialog>;
   if (panel === "defaults") return <Dialog title={task.defaults_applied ? "派生记录" : "套用模板默认项"} close={dismiss}>
@@ -95,7 +98,7 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
         setMessage("文件校验通过，已开始下载。");
       })}><Download />签发并下载</Button>
   </Dialog>;
-  if (panel === "source" && field) return <Evidence records={sources(field)} initial={source} close={close} />;
+  if (panel === "source" && field) return <Evidence records={sources(field)} initial={source} docLabels={book.docLabels} close={close} />;
   const refill = async (application: Application) => {
     const next = await write<Task>(book.path + "/application", { application, use_latest_profile: true }, undefined, "PATCH");
     open(next.task_id);
@@ -135,17 +138,20 @@ function ProofDialog({ sheets, page, setPage, path, fullscreen, close }: {
   </Dialog>;
 }
 
-function Evidence({ records, initial, close }: { records: Source[]; initial: number; close: () => void }) {
+function Evidence({ records, initial, docLabels, close }: {
+  records: Source[]; initial: number; docLabels?: Record<string, DocumentLabel>; close: () => void;
+}) {
   const [index, setIndex] = useState(initial);
   return <Dialog title="原件溯源" close={close} wide>
-    <SourcePreview records={records} index={index} setIndex={setIndex} />
+    <SourcePreview records={records} index={index} setIndex={setIndex} docLabels={docLabels} />
   </Dialog>;
 }
 
-export function SourcePreview({ records, index, setIndex }: {
-  records: Source[]; index: number; setIndex: (index: number) => void;
+export function SourcePreview({ records, index, setIndex, docLabels }: {
+  records: Source[]; index: number; setIndex: (index: number) => void; docLabels?: Record<string, DocumentLabel>;
 }) {
   const source = records[index]!;
+  const doc = docLabels?.[source.doc_id];
   const path = "/documents/" + source.doc_id;
   const data = useData(path + ":" + source.page + ":" + index + ":" + source.artifact_id, async () => {
     const params = source.artifact_id ? "?artifact_id=" + encodeURIComponent(source.artifact_id) : "";
@@ -157,7 +163,7 @@ export function SourcePreview({ records, index, setIndex }: {
       bbox: source.bbox ?? page.elements.find(e => e.element_id === source.element_id)?.bbox };
   });
   return <>
-    <div className="row spread"><strong>第 {source.page} 页</strong>
+    <div className="row spread"><strong title={doc?.fullName}>{doc ? `${doc.label} · ` : ""}第 {source.page} 页</strong>
       <Stepper index={index} count={records.length} unit="份" onChange={setIndex} /></div>
     <blockquote>{safeText(source.evidence_snippet ?? source.normalized_value)}</blockquote>
     {!data.data ? <Loading {...data} /> : data.data.sheet ? <div className="proof">
@@ -241,6 +247,7 @@ export function Correction({ company, paths, title, close, refill, saved, upload
   const custom = manual || !records.length;
   const batch = current?.profile.batch_id;
   const documents = useData(batch ?? "", async () => batch ? (await get<Batch>("/batches/" + batch)).documents : []);
+  const docLabels = buildDocumentLabels(documents.data ?? []);
   const options = Object.fromEntries((documents.data ?? []).map((d,i) => [d.doc_id, safeText(d.filename) || "资料 " + (i+1)]));
   for (const f of current?.fields ?? []) {
     for (const e of f.evidence) options[e.doc_id] ??= "档案原件 " + (Object.keys(options).length + 1);
@@ -275,7 +282,7 @@ export function Correction({ company, paths, title, close, refill, saved, upload
       <div className="comparison" inert={pending}>
         <div className="grid">
           {source && <SourcePreview key={source.doc_id + ":" + source.page} records={custom ? [source] : records}
-            index={custom ? 0 : index} setIndex={i => { setIndex(i); setValue(""); }} />}
+            index={custom ? 0 : index} setIndex={i => { setIndex(i); setValue(""); }} docLabels={docLabels} />}
           {custom && <>
             {!documents.data && <Loading {...documents} />}
             <Choice label="原件" options={options} value={sourceId ?? ""} change={id => { setDoc(id); setPage("1"); setSnippet(""); }} />

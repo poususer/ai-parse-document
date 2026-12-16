@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, errorText } from "./src/api.ts";
 import { actionName, allowed, reasonLabel } from "./src/audit.ts";
-import { applicationChanges, applicationPaths, clampTraceAnchor, clampZoomScale, correctionTarget, grantPayload, invalidSelection, matchDocuments,
+import { applicationChanges, applicationPaths, buildDocumentLabels, clampTraceAnchor, clampZoomScale, correctionTarget, grantPayload, invalidSelection, matchDocuments,
   objectQuery, previewDpi, sampleNeedsReview, selectedItem, taskDestination, zoomScaleForPreset } from "./src/domain.ts";
 import { auditTrack, canPromote, correctionEvidence, defaultItems, formatBusinessValue, geometry, latestSnapshot, progressUpdate, redAlerts, sources, taskPosition } from "./src/domain.ts";
 
@@ -19,6 +19,60 @@ test("one source used for several address components has one trace, conflicting 
   assert.equal(sources({ conflicts: [], evidence: [item, item] }).length, 1);
   const candidates = [{ ...item, normalized_value: "a" }, { ...item, normalized_value: "b" }];
   assert.deepEqual(sources({ conflicts: [{ candidates }] }), candidates);
+});
+
+test("sources deduplicates same block with different snippets, collapses composite blocks, and keeps distinct conflict values", () => {
+  const noisy = { doc_id: "d1", page: 1, element_id: "p1-e7", evidence_snippet: "1500 11th Street Date Filed: 9/9/2026" };
+  const clean = { doc_id: "d1", page: 1, element_id: "p1-e7", evidence_snippet: "Date Filed: 9/9/2026" };
+  const bare = { doc_id: "d1", page: 1, element_id: "p1-e7", evidence_snippet: "9/9/2026" };
+  const deduped = sources({ conflicts: [], evidence: [noisy, bare, clean] });
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].evidence_snippet, "Date Filed: 9/9/2026");
+
+  // Composite field (e.g. b019) repeating 2 blocks x 4 paths = 8 items collapses to 2 blocks
+  const blockA = { doc_id: "d1", page: 1, element_id: "p1-e4", evidence_snippet: "SACRAMENTO, CA 95814" };
+  const blockB1 = { doc_id: "d2", page: 1, element_id: "p1-e8", evidence_snippet: "1500 11th St Sacramento, CA 95814" };
+  const blockB2 = { doc_id: "d2", page: 1, element_id: "p1-e8", evidence_snippet: "Principal Address: Sacramento, CA 95814" };
+  const composite = sources({
+    conflicts: [],
+    evidence: [blockA, blockB1, blockA, blockB2, blockA, blockB1, blockA, blockB2],
+  });
+  assert.equal(composite.length, 2);
+  assert.equal(composite[1].evidence_snippet, "Principal Address: Sacramento, CA 95814");
+
+  // Conflicts: same block + same normalized_value collapses to cleanest snippet, different normalized_value stays separate
+  const conflictDeduped = sources({
+    conflicts: [{
+      candidates: [
+        { ...noisy, normalized_value: "2026-09-09" },
+        { ...clean, normalized_value: "2026-09-09" },
+        { ...bare, normalized_value: "2026-09-10" },
+      ],
+    }],
+    evidence: [],
+  });
+  assert.equal(conflictDeduped.length, 2);
+  assert.equal(conflictDeduped[0].evidence_snippet, "Date Filed: 9/9/2026");
+  assert.equal(conflictDeduped[1].normalized_value, "2026-09-10");
+});
+
+test("buildDocumentLabels derives concise labels with full filenames and handles collisions safely", () => {
+  const labels = buildDocumentLabels([
+    { doc_id: "d1", filename: "BrightCrate Global LLC——EIN.pdf" },
+    { doc_id: "d2", filename: "BrightCrate Global LLC——公司章程.pdf" },
+    { doc_id: "d3", filename: "BrightCrate Global LLC——申请通知书.pdf" },
+  ]);
+  assert.deepEqual(labels.d1, { label: "EIN", fullName: "BrightCrate Global LLC——EIN.pdf" });
+  assert.deepEqual(labels.d2, { label: "公司章程", fullName: "BrightCrate Global LLC——公司章程.pdf" });
+  assert.deepEqual(labels.d3, { label: "申请通知书", fullName: "BrightCrate Global LLC——申请通知书.pdf" });
+
+  // Collision falls back to full stem without extension
+  const collided = buildDocumentLabels([
+    { doc_id: "a", filename: "甲方——EIN.pdf" },
+    { doc_id: "b", filename: "乙方——EIN.pdf" },
+  ]);
+  assert.equal(collided.a.label, "甲方——EIN");
+  assert.equal(collided.b.label, "乙方——EIN");
 });
 
 test("only empty eligible fields and applied template defaults enter the default review", () => {

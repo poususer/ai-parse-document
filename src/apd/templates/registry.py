@@ -40,6 +40,7 @@ from apd.contracts import (
     WidgetSpec,
 )
 from apd.contracts.ports import ObjectStore
+from apd.profiles.extractor import deduplicate_evidence_refs
 from apd.templates.semantics import SemanticMatchResult, match_tu_semantics
 from apd.templates.transforms import apply_transform, format_ein, normalize_bool_token
 
@@ -899,7 +900,7 @@ class LocalTemplateRegistry:
             alert_level=overall_alert,
             conflicts=conflicts,
             provenance=FieldProvenance(inputs=inputs),
-            evidence=evidence,
+            evidence=deduplicate_evidence_refs(evidence),
         )
 
     def _derive_years_in_business(

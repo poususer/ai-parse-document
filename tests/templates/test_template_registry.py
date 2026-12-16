@@ -652,3 +652,59 @@ def test_rejects_non_blank_template_and_future_formation_date(
     assert by_id_def["f009"].reason == "DEFAULT_BLOCKED_BY_CONTEXT:compliance.bankruptcy"
     assert by_id_def["f010"].value_source_tier == ValueSourceTier.TEMPLATE_DEFAULT
     assert by_id_def["f010"].output_value == "N"
+
+
+def test_composite_field_deduplicates_shared_block_evidence(
+    synthetic_rule_snapshot: RuleSnapshot,
+    blank_template_bytes: bytes,
+) -> None:
+    """Composite template fields like b019 deduplicate repeated block evidence across inputs."""
+    store = InMemoryObjectStore()
+    registry = LocalTemplateRegistry(store)
+    blank_src = _make_template_source(store, blank_template_bytes, template_id="tpl-dedup")
+    schema = registry.inspect(blank_src)
+
+    ev_block_1 = EvidenceRef(
+        doc_id="doc-ein",
+        page=1,
+        element_id="p1-e4",
+        evidence_snippet="SAN DIEGO, CA 92101",
+    )
+    ev_block_2 = EvidenceRef(
+        doc_id="doc-art",
+        page=1,
+        element_id="p1-e8",
+        evidence_snippet="Principal Address: San Diego, CA 92101",
+    )
+    base = _sample_profile()
+    addr_fields = [
+        ProfileField(
+            profile_field_id=f"pf-addr-{part}",
+            field_path=f"address.physical.{part}",
+            raw_value=val,
+            normalized_value=val,
+            value_source_tier=ValueSourceTier.DOCUMENT_EXTRACTED,
+            confidence_score=0.95,
+            alert_level=AlertLevel.GREEN,
+            confirmation_status=ConfirmationStatus.AUTO_CONFIRMED,
+            evidence=[ev_block_1, ev_block_2],
+        )
+        for part, val in (
+            ("city", "SAN DIEGO"),
+            ("state", "CA"),
+            ("zip", "92101"),
+            ("country", "US"),
+        )
+    ]
+    existing_paths = {f.field_path for f in addr_fields}
+    updated_fields = [f for f in base.fields if f.field_path not in existing_paths] + addr_fields
+    profile = base.model_copy(update={"fields": updated_fields})
+    ctx = TaskContext(resolution=CompanyResolution(method=ResolutionMethod.EIN))
+    plan = registry.resolve(schema, profile, ctx, synthetic_rule_snapshot, date(2026, 5, 15))
+    b019 = next(f for f in plan.fields if f.field_id == "b019")
+    assert b019.output_value == "SAN DIEGO, CA 92101, US"
+    assert len(b019.evidence) == 2
+    assert {(ev.doc_id, ev.element_id) for ev in b019.evidence} == {
+        ("doc-ein", "p1-e4"),
+        ("doc-art", "p1-e8"),
+    }

@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ArrowRight, ChevronDown, CircleAlert, Eye, FileText, ListFilter, Maximize2, PanelLeftClose, PanelLeftOpen, Pencil, ScanLine, Sparkles, Stamp } from "lucide-react";
 import { get, list, pages, type User } from "./api";
-import { applicationPaths, defaultItems, formatBusinessValue, geometry, hasResult, order, pendingTask, redAlerts, sources,
-  type Company, type Field, type Fill, type Located, type Mapping, type Preview, type Report, type Task, type Template } from "./domain";
+import { applicationPaths, buildDocumentLabels, defaultItems, formatBusinessValue, geometry, hasResult, order, pendingTask, redAlerts, sources,
+  type Batch, type Company, type Field, type Fill, type Located, type Mapping, type Preview, type Report, type Task, type Template } from "./domain";
 import { Button, Dialog, Loading, useSelection, Stepper, percent, rise, safeText, statusText, useData } from "./ui";
 import { Clip, Folder, Page, Traces, useSheetViewport, ZoomControls } from "./Paper";
 import { profilePaths, ReviewPanel, type Panel } from "./ReviewPanel";
@@ -12,11 +12,33 @@ import { fieldName, templateName } from "./mapping";
 
 async function loadBook(task: Fill) {
   const path = "/fill-tasks/" + task.task_id;
-  const [template, maps, report, values, preview] = await Promise.all([
+  const [template, maps, report, values, preview, batch] = await Promise.all([
     get<Template>("/templates/" + task.template_id), list<Mapping>(`/templates/${task.template_id}/fields`),
     pages<Field, Report>(path + "/report"), list<Field>(path + "/fields"),
     task.pdf_available ? get<Preview>(path + "/preview") : null,
+    task.batch_id ? get<Batch>("/batches/" + encodeURIComponent(task.batch_id)).catch(() => null) : null,
   ]);
+  const batchDocs = [...(batch?.documents ?? [])];
+  const knownDocIds = new Set(batchDocs.map(d => d.doc_id));
+  const referencedDocIds = new Set<string>();
+  for (const entry of [...report.items, ...values]) {
+    for (const ev of entry.evidence ?? []) referencedDocIds.add(ev.doc_id);
+    for (const conf of entry.conflicts ?? []) {
+      for (const cand of conf.candidates ?? []) referencedDocIds.add(cand.doc_id);
+    }
+  }
+  if (task.company_id && [...referencedDocIds].some(docId => !knownDocIds.has(docId))) {
+    const companyBatches = await list<Batch>("/batches?company_id=" + encodeURIComponent(task.company_id)).catch(() => []);
+    for (const b of companyBatches) {
+      for (const doc of b.documents ?? []) {
+        if (!knownDocIds.has(doc.doc_id)) {
+          knownDocIds.add(doc.doc_id);
+          batchDocs.push(doc);
+        }
+      }
+    }
+  }
+  const docLabels = buildDocumentLabels(batchDocs);
   const byMap = new Map(maps.map(m => [m.template_field_id, m]));
   const byValue = new Map(values.map(v => [v.template_field_id, v]));
   const fields: Located[] = report.items.map((entry, i) => {
@@ -27,7 +49,7 @@ async function loadBook(task: Fill) {
       pct_rect: mapping && sheet ? geometry(mapping, sheet, preview!.default_dpi) : undefined };
   });
   fields.sort((a,b) => order(a) - order(b));
-  return { task, path, maps, template, report, fields, sheets: preview?.pages ?? [] };
+  return { task, path, maps, template, report, fields, sheets: preview?.pages ?? [], docLabels };
 }
 export type Book = Awaited<ReturnType<typeof loadBook>>;
 type Props = { intake: (company?: string, template?: string) => void; user: User; choose: (id: string) => void };
@@ -212,14 +234,18 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
           </div>
           <div key={field.field_id + "-sources"} className="evidence">
             {evidence.slice(0,3).map((item,i) => {
-              const mismatch = item.normalized_value != null && item.normalized_value !== field.conflicts[0]?.selected_value;
+              const mismatch = item.normalized_value != null && field.conflicts.length > 0 &&
+                !field.conflicts.some(group => group.selected_value === item.normalized_value);
+              const doc = book.docLabels[item.doc_id];
+              const title = doc ? (mismatch ? `异文候选 · ${doc.label}` : doc.label) : (mismatch ? "异文候选" : "原件证据");
               return <Button className="slip" key={i} data-trace={mismatch ? "warn" : "match"}
+                title={doc?.fullName}
                 onHoverStart={() => setTracing(i)} onHoverEnd={() => setTracing(null)}
                 onFocus={() => setTracing(i)} onBlur={() => setTracing(null)}
                 initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: i * .07 }}
                 onClick={() => { setSource(i); setPanel("source"); }}>
                 <i className="seal"><FileText /></i>
-                <div><strong>{mismatch ? "异文候选" : "原件证据"}</strong>
+                <div><strong className="ellipsis" style={{ display: "block" }}>{title}</strong>
                   <small>第 {item.page} 页{item.authority_level && " · " + item.authority_level + " 级依据"}</small></div>
                 <b className="ellipsis">{formatBusinessValue(item.normalized_value ?? item.evidence_snippet, "") || "查看原件"}</b><Eye />
               </Button>;
