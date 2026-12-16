@@ -281,7 +281,7 @@ export function useSheetViewport(
   currentScaleRef.current = effectiveScale;
 
   const paperWidth = viewportSize.width > 0
-    ? Math.max(240, Math.round(viewportSize.width * effectiveScale))
+    ? Math.max(240, Math.floor(viewportSize.width * effectiveScale))
     : undefined;
 
   const dpi = previewDpi({
@@ -332,7 +332,7 @@ export function useSheetViewport(
     };
     vp.addEventListener("wheel", onWheel, { passive: false });
     return () => vp.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [sheet?.page, options?.expanded, options?.fullscreen]);
 
   const onPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
