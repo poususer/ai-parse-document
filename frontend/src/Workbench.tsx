@@ -1,12 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowRight, ChevronDown, CircleAlert, Eye, FileText, ListFilter, Maximize2, Pencil, ScanLine, Sparkles, Stamp } from "lucide-react";
 import { get, list, pages, type User } from "./api";
-import { defaultItems, formatBusinessValue, geometry, hasResult, order, pendingTask, redAlerts, sources,
+import { applicationPaths, defaultItems, formatBusinessValue, geometry, hasResult, order, pendingTask, redAlerts, sources,
   type Company, type Field, type Fill, type Located, type Mapping, type Preview, type Report, type Task, type Template } from "./domain";
-import { Button, Dialog, Loading, Stepper, percent, rise, safeText, statusText, useData } from "./ui";
+import { Button, Dialog, Loading, useSelection, Stepper, percent, rise, safeText, statusText, useData } from "./ui";
 import { Clip, Folder, Page, Traces } from "./Paper";
-import { ReviewPanel, type Panel } from "./ReviewPanel";
+import { profilePaths, ReviewPanel, type Panel } from "./ReviewPanel";
 import { Progress } from "./Tasks";
 import { fieldName, templateName } from "./mapping";
 
@@ -27,22 +27,25 @@ async function loadBook(task: Fill) {
       pct_rect: mapping && sheet ? geometry(mapping, sheet, preview!.default_dpi) : undefined };
   });
   fields.sort((a,b) => order(a) - order(b));
-  return { task, path, template, report, fields, sheets: preview?.pages ?? [] };
+  return { task, path, maps, template, report, fields, sheets: preview?.pages ?? [] };
 }
 export type Book = Awaited<ReturnType<typeof loadBook>>;
-type Props = { intake: () => void; user: User; taskId: string; choose: (id: string) => void };
-type Shelf = { companies: Company[]; tasks: Task[]; templates: Template[] };
+type Props = { intake: (company?: string, template?: string) => void; user: User; choose: (id: string) => void };
+type Shelf = { companies: Company[]; tasks: Task[] };
 
-export function Workbench(props: Props) {
-  const shelf = useData(props.taskId, async () => {
-    const [companies, tasks, templates] = await Promise.all([
-      list<Company>("/companies"), list<Task>("/tasks?kind=FILL"), list<Template>("/templates?status=PUBLISHED"),
+export function Workbench({ user, initial, intake }: Omit<Props, "choose"> & { initial: string }) {
+  const [taskId, choose] = useState(initial);
+  const shelf = useData("fill-shelf", async () => {
+    const [companies, tasks] = await Promise.all([
+      list<Company>("/companies"), list<Task>("/tasks?kind=FILL"),
     ]);
-    return { companies, tasks, templates };
+    return { companies, tasks };
   });
+  const id = taskId || shelf.data?.tasks[0]?.task_id || "";
+  useEffect(() => { if (!taskId && id) choose(id); }, [taskId, id]);
+  useSelection("workbench", { task_id: id }, !!shelf.data);
   if (!shelf.data) return <Loading {...shelf} />;
-  const id = props.taskId || shelf.data.tasks[0]?.task_id || "";
-  return <Volume {...props} key={id} id={id} shelf={shelf.data} reload={shelf.reload} />;
+  return <Volume {...{ user, intake, choose }} key={id} id={id} shelf={shelf.data} reload={shelf.reload} />;
 }
 
 function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: string; shelf: Shelf; reload: () => void }) {
@@ -55,8 +58,7 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
     const task = id ? await get<Fill>("/fill-tasks/" + id) : null;
     return { task, book: task && hasResult(task.status) ? await loadBook(task) : null };
   });
-  const operator = user.roles.includes("OPERATOR");
-  const reviewer = user.roles.includes("REVIEWER");
+  const operator = user.capabilities.can_fill;
   const { book, task } = result.data ?? {};
   const company = shelf.companies.find(c => c.company_id === task?.company_id);
   const fields = book?.fields ?? [];
@@ -70,10 +72,19 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
   const select = (next: Located) => {
     setTracing(null); setFocus(next.field_id); setPage(next.page); setPanel(null);
   };
+  const upload = user.capabilities.can_upload_batch ? () => intake(task?.company_id ?? "", task?.template_id) : undefined;
+  const hasApplication = !!book && (applicationPaths(book.maps).length > 0 || Object.keys(book.task.application ?? {}).length > 0);
+  const resolve = (item: Located) => {
+    select(item);
+    if (item.mapping && applicationPaths([item.mapping]).length) setPanel("application");
+    else if (task?.company_id && profilePaths(item).length && user.capabilities.can_correct_profile) setPanel("edit");
+    else if (upload) upload();
+    else setPanel("report");
+  };
   const open = (next: string) => {
     setPanel(null);
-    if (next === id) reload();
-    else choose(next);
+    choose(next);
+    reload();
   };
   return <>
     <header className="top">
@@ -86,7 +97,8 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
       </div>
       <div className="row tools">
         <Button onClick={() => setPanel("tasks")}><ListFilter />任务 {shelf.tasks.length}</Button>
-        {(operator || reviewer) && <Button onClick={intake}>{operator ? "新建填表" : "资料归属"}</Button>}
+        {operator && <Button onClick={() => intake()}>新建填表</Button>}
+        {hasApplication && operator && <Button onClick={() => setPanel("application")}>本次申请</Button>}
         {book && <>
           <Button onClick={() => setPanel("defaults")}><Sparkles />{task?.defaults_applied ? "派生记录" : "套用默认"}<b>{defaults.length}</b></Button>
           <Button className="light" disabled={!sheet} onClick={() => setPanel("preview")}><Eye />预览</Button>
@@ -97,9 +109,9 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
       </div>
     </header>
     {!result.data ? <Loading {...result} /> : !book ? <div className="loading">
-      {task && pendingTask(task.status) ? <Progress id={id} done={reload} cancel={operator} />
+      {task && pendingTask(task.status) ? <Progress id={id} done={reload} cancel={user.roles.includes("OPERATOR")} />
         : <><h2>{task ? statusText(task.status) : "尚无填表任务"}</h2>
-          {operator && <Button className="primary" onClick={intake}>新建填表</Button>}</>}
+          {operator && <Button className="primary" onClick={() => intake()}>新建填表</Button>}</>}
     </div> : <div className="stage">
       <section className="desk" aria-label="申请书稿面">
         {sheet ? <motion.div className="stack" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
@@ -152,11 +164,12 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
                 <small>{field.mapping?.required ? "必填" : "选填"} · 第 {field.page} 页</small></div>
             </div>}
           </div>
-          <div className="row decision">
+          <div className="row decision wrap">
             <Button className="primary" onClick={() => select(fields[(index+1) % fields.length]!)}>查看下一项<ArrowRight /></Button>
-            {reviewer && field.inputs.some(input => input.profile_field_id)
-              ? <Button className="light" onClick={() => setPanel("edit")}><Pencil />人工修正</Button>
-              : <Button className="light" onClick={() => setPanel("catalog")}>复核清单</Button>}
+            {(field.alert_level === "RED" || !field.output_value || field.conflicts.length || field.alert_level === "YELLOW") &&
+              <Button className="light" onClick={() => resolve(field)}><Pencil />{field.alert_level === "RED" ? "原地解决" : "纠错或补录"}</Button>}
+            {upload && (field.alert_level === "RED" || !field.output_value) &&
+              <Button onClick={upload}>去补传资料</Button>}
           </div>
         </>}
       </section>
@@ -167,7 +180,8 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
         <TaskList shelf={shelf} id={id} open={open} />
         <Button className="light" onClick={reload}>刷新任务</Button>
       </Dialog>
-        : panel && book && <ReviewPanel key={panel} {...{ book, field, sheet, panel, source, select, defaults, alerts, operator, reviewer, open }}
+        : panel && book && <ReviewPanel key={panel} {...{ book, field, sheet, panel, source, select, defaults, alerts, operator, upload, resolve, open }}
+          companyName={safeText(company?.display_name)}
           close={() => setPanel(null)} />}
     </AnimatePresence>
   </>;

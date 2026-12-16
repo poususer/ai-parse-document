@@ -1,20 +1,23 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowDown, Check, ChevronDown, ChevronRight, FileCheck2, GitBranch, Network, SlidersHorizontal } from "lucide-react";
 import { digest, list, read, write } from "./api";
-import { formatBusinessValue, type Mapping, type Rule, type Task, type Template, type TemplateDetail } from "./domain";
+import { formatBusinessValue, selectedItem, type Mapping, type Rule, type Task, type Template, type TemplateDetail } from "./domain";
 import { fieldName, pathName, standardPaths, templateName, transforms } from "./mapping";
 import { Progress } from "./Tasks";
-import { Button, Choice, Dialog, FilePicker, Loading, Switch, TextBox, rise, statusText, useData, useRequest } from "./ui";
+import { Unavailable, useSelection, Button, Choice, Dialog, FilePicker, Loading, Switch, TextBox, rise, statusText, useData, useRequest } from "./ui";
 
-export function Templates({ admin }: { admin: boolean }) {
-  const [id, setId] = useState("");
+export function Templates({ admin, initial }: { admin: boolean; initial: string }) {
+  const [id, setId] = useState(initial);
   const [panel, setPanel] = useState<"list" | "import" | null>(null);
   const [importId, setImportId] = useState("");
   const library = useData("templates", () => list<Template>(admin ? "/templates" : "/templates?status=PUBLISHED"));
+  const current = selectedItem(library.data ?? [], id, t => t.template_id);
+  useEffect(() => { if (!id && current) setId(current.template_id); }, [id, current]);
+  useSelection("templates", { template_id: id || current?.template_id }, !!library.data);
   if (!library.data) return <Loading {...library} />;
   const all = library.data;
-  const current = all.find(t => t.template_id === id) ?? all[0];
+  if (!current && id && !importId) return <Unavailable label="模板" reset={() => setId("")} />;
   const family = all.filter(t => t.template_key === current?.template_key).sort((a,b) => a.version_no - b.version_no);
   const choose = (next: string) => { setId(next); setPanel(null); };
   const refresh = (next: string) => { choose(next); library.reload(); };
@@ -71,12 +74,13 @@ function Blueprint({ current, family, choose, admin, refresh }: {
   const [tab, setTab] = useState("");
   const [dialog, setDialog] = useState<"edit" | "publish" | null>(null);
   const path = "/templates/" + current.template_id;
-  const { pending, message, conflict, run, setMessage } = useRequest();
   const record = useData(path, async () => {
     const { data: detail, etag } = await read<TemplateDetail>(path);
     const fields = await list<Mapping>(path + "/fields");
     return { detail, etag, fields };
   });
+  const labels = Object.fromEntries((record.data?.fields ?? []).map((f,i) => [f.template_field_id, fieldName(f,i)]));
+  const { pending, message, conflict, run, setMessage, issues } = useRequest(labels);
   if (!record.data) return <Loading {...record} />;
   const { detail, etag, fields } = record.data;
   const draft = detail.status === "DRAFT";
@@ -90,6 +94,10 @@ function Blueprint({ current, family, choose, admin, refresh }: {
   const name = (f: Mapping) => fieldName(f, fields.indexOf(f));
   const dismiss = () => { if (!pending) { setDialog(null); setMessage(""); } };
   const notice = message && <div className="grid"><p role="alert">{message}</p>
+    {fields.filter(f => issues.some(e => e.ref_id === f.template_field_id)).map(f =>
+      <Button key={f.template_field_id} className="light" onClick={() => {
+        dismiss(); setTab("全部"); setFocus(f.template_field_id);
+      }}>定位到第 {f.page} 页 · {name(f)}</Button>)}
     {conflict && <Button className="light" onClick={() => refresh(current.template_id)}>重新调阅最新版本</Button>}</div>;
   return <>
     <div className="stage secondary">

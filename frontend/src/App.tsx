@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, LayoutGroup, MotionConfig, motion, useMotionValue, useReducedMotion, useSpring } from "motion/react";
 import { Activity, Archive, ArrowRight, Database, Fingerprint, Layers, Stamp, LockKeyhole, ScanText, ShieldCheck, Waypoints } from "lucide-react";
 import { checkIdentity, login, logout, restore, type User } from "./api";
-import { Button, Dialog, Loading, TextBox, rise, spring, useData, useRequest } from "./ui";
+import { invalidSelection, objectQuery } from "./domain";
+import { Button, Dialog, Unavailable, Loading, TextBox, rise, spring, useData, useRequest } from "./ui";
 import { Clip, Folder } from "./Paper";
 import { Workbench } from "./Workbench";
 import { Templates } from "./Templates";
@@ -72,41 +73,41 @@ function Entrance({ enter }: { enter: (user: User) => void }) {
 
 function Workspace({ user }: { user: User }) {
   const [account, setAccount] = useState(false);
-  const admin = user.roles.includes("ADMIN");
+  const admin = user.capabilities.can_manage_roles;
   const business = user.roles.includes("OPERATOR") || user.roles.includes("REVIEWER");
-  const reviewer = user.roles.includes("REVIEWER");
+  const reviewer = user.capabilities.can_review_redacted_copy;
   const permissions: Record<View, boolean> = {
     workbench: business, intake: business, tasks: true, templates: true,
-    quality: admin, datasets: admin, access: admin || reviewer,
+    quality: user.capabilities.can_manage_eval, datasets: user.capabilities.can_manage_eval, access: admin || reviewer,
   };
   const allowed = views.filter(([id]) => permissions[id]);
-  const route = () => allowed.find(([id]) => location.pathname === "/" + id)?.[0] ?? (business ? "workbench" : "templates");
-  const [view, setView] = useState(route);
-  const [taskId, setTaskId] = useState("");
-  const [evaluation, setEvaluation] = useState<{ id: string; model: boolean }>();
-  const [batch, setBatch] = useState("");
-  const [intakeTab, setIntakeTab] = useState("公司档案");
-  function navigate(next: View) {
-    if (view === next || !permissions[next]) return;
-    history.pushState(null, "", "/" + next);
-    setView(next);
+  const home = business ? "workbench" : "templates";
+  const readRoute = () => ({
+    view: views.find(([id]) => location.pathname === "/" + id)?.[0] ?? home,
+    params: new URLSearchParams(location.search),
+  });
+  const [{ view, params }, setRoute] = useState(readRoute);
+  const recent = useRef<Partial<Record<View, string>>>({});
+  const invalid = invalidSelection(params);
+  function update() {
+    setRoute(readRoute());
+  }
+  function navigate(next: View, values: Record<string, string | undefined> = {}) {
+    const query = objectQuery(values);
+    if (view === next && !invalid && permissions[view] && !query) return;
+    if (!invalid && permissions[view]) recent.current[view] = location.search;
+    history.pushState(null, "", "/" + next + (query ? "?" + query : ""));
+    update();
   }
   function openFill(id: string) {
-    setTaskId(id);
-    navigate("workbench");
+    navigate("workbench", { task_id: id });
   }
   function openRun(id: string, model: boolean) {
-    setEvaluation({ id, model });
-    navigate("quality");
-  }
-  function openIntake(tab: string) {
-    setIntakeTab(tab);
-    navigate("intake");
+    navigate("quality", { run_id: id, mode: model ? "model" : "parser" });
   }
   const { pending, message, run } = useRequest();
   useEffect(() => {
-    const update = () => setView(route());
-    history.replaceState(null, "", "/" + view);
+    if (location.pathname !== "/" + view) history.replaceState(null, "", "/" + view + location.search);
     window.addEventListener("popstate", update);
     return () => window.removeEventListener("popstate", update);
   }, [view]);
@@ -117,7 +118,11 @@ function Workspace({ user }: { user: User }) {
       <nav aria-label="功能导航">
         <LayoutGroup id="folio">
           {allowed.map(([id, label, Icon]) => <Button key={id} aria-current={view === id ? "page" : undefined}
-            onClick={() => { navigate(id); }}>
+            onClick={() => {
+              if (id === view && !invalid) return;
+              const last = new URLSearchParams(recent.current[id]);
+              navigate(id, Object.fromEntries(last));
+            }}>
             {view === id && <motion.i layoutId="marker" transition={spring} />}
             <Icon /><span>{id === "access" && !admin ? "副本复核" : label}</span>
           </Button>)}
@@ -128,15 +133,20 @@ function Workspace({ user }: { user: User }) {
       </Button>
     </aside>
     <AnimatePresence mode="wait">
-      <motion.section key={view} className="scene" {...rise}>
-        {view === "workbench" && business && <Workbench user={user} taskId={taskId} choose={setTaskId} intake={() => openIntake(user.roles.includes("OPERATOR") ? "公司档案" : "处理归属")} />}
-        {view === "intake" && business && <Intake {...{ user, batch, setBatch, open: openFill, initial: intakeTab }} />}
-        {view === "tasks" && <Tasks {...{ user, openFill, openRun }} templates={() => navigate("templates")}
-          intake={() => openIntake("资料入库")} />}
-        {view === "datasets" && admin && <Datasets open={openRun} />}
-        {view === "access" && (admin || reviewer) && <Access admin={admin} reviewer={reviewer} />}
-        {view === "templates" && <Templates admin={admin} />}
-        {view === "quality" && admin && <Quality initial={evaluation} datasets={() => navigate("datasets")} />}
+      <motion.section key={view + params.toString()} className="scene" {...rise}>
+        {invalid || !permissions[view] ? <Unavailable label="页面或对象" reset={() => navigate(home)} /> : <>
+          {view === "workbench" && <Workbench user={user} initial={params.get("task_id") ?? ""}
+            intake={(company, template) => navigate("intake", { tab: company !== undefined ? "upload" : "profiles",
+              company_id: company, auto: company === "" ? "1" : undefined, template_id: template })} />}
+          {view === "intake" && <Intake user={user} open={openFill} initial={params} />}
+          {view === "tasks" && <Tasks {...{ user, openFill, openRun }} initial={params}
+            templates={id => navigate("templates", { template_id: id })}
+            intake={id => navigate("intake", { tab: "upload", batch_id: id })} />}
+          {view === "datasets" && <Datasets open={openRun} initial={params.get("dataset_id") ?? ""} user={user} />}
+          {view === "access" && <Access admin={admin} reviewer={reviewer} user={user} />}
+          {view === "templates" && <Templates admin={admin} initial={params.get("template_id") ?? ""} />}
+          {view === "quality" && <Quality initial={params} datasets={id => navigate("datasets", { dataset_id: id })} />}
+        </>}
       </motion.section>
     </AnimatePresence>
     <AnimatePresence>
@@ -147,7 +157,7 @@ function Workspace({ user }: { user: User }) {
             transition={{ ...spring, delay: .1 }}>
             <Fingerprint />
             <div><h3>{labels.join(" · ")}</h3>
-              <small>{business ? "已授权 " + user.company_ids.length + " 家公司" : "模板与评测管理"}</small>
+              <small>{business ? user.has_org_scope ? "全组织业务范围" : "已授权 " + user.company_ids.length + " 家公司 · " + user.batch_ids.length + " 个批次" : "模板与评测管理"}</small>
             </div>
             <motion.i initial={{ scale: 1.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}
               transition={{ ...spring, delay: .23 }}><ShieldCheck /></motion.i>
@@ -157,7 +167,10 @@ function Workspace({ user }: { user: User }) {
           <Stamp />{admin ? "权限与审计" : "副本复核"}</Button>}
         <small>切换身份会退出该账号的所有设备，随后可用其他账号登录。</small>
         {message && <p role="alert">{message}</p>}
-        <Button className="dark" disabled={pending} onClick={() => void run(logout)}><LockKeyhole />退出并切换身份</Button>
+        <Button className="dark" disabled={pending} onClick={() => void run(async () => {
+          await logout();
+          history.replaceState(null, "", "/");
+        })}><LockKeyhole />退出并切换身份</Button>
       </Dialog>}
     </AnimatePresence>
   </>;
@@ -171,7 +184,7 @@ export default function App() {
     return true;
   });
   useEffect(() => {
-    const reset = () => { setUser(null); history.replaceState(null, "", "/"); };
+    const reset = () => setUser(null);
     window.addEventListener("signed-out", reset);
     window.addEventListener("focus", checkIdentity);
     return () => {

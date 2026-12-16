@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { ApiError, errorText } from "./src/api.ts";
+import { actionName, allowed, reasonLabel } from "./src/audit.ts";
+import { applicationChanges, applicationPaths, correctionTarget, grantPayload, invalidSelection, matchDocuments,
+  objectQuery, sampleNeedsReview, selectedItem, taskDestination } from "./src/domain.ts";
 import { auditTrack, canPromote, correctionEvidence, defaultItems, formatBusinessValue, geometry, latestSnapshot, progressUpdate, redAlerts, sources, taskPosition } from "./src/domain.ts";
 
 test("PDF rectangles use a bottom-left origin and the server's raster DPI", () => {
@@ -122,4 +126,99 @@ test("server-sent stage and evaluation progress use separate event headers", () 
   assert.equal(next.stage, "SCORE");
   assert.equal(progressUpdate(": heartbeat", next), undefined);
   assert.equal(progressUpdate('event: stage_changed\ndata: {"task_id":"b","revision":7}', next), undefined);
+});
+
+test("explicit URL objects never fall back to a different record after refresh", () => {
+  const items = [{ id: "a" }, { id: "b" }];
+  assert.equal(selectedItem(items, "", x => x.id), items[0]);
+  assert.equal(selectedItem(items, "b", x => x.id), items[1]);
+  assert.equal(selectedItem(items, "expired", x => x.id), undefined);
+  const id = "123e4567-e89b-12d3-a456-426614174000";
+  for (const name of ["task_id","batch_id","company_id","dataset_id","template_id","run_id"]) {
+    const params = new URLSearchParams(objectQuery({ [name]: id, unused: "" }));
+    assert.equal(params.get(name), id);
+    assert.equal(params.has("unused"), false);
+    assert.equal(invalidSelection(params), false);
+    params.append(name, id);
+    assert.equal(invalidSelection(params), true);
+    params.set(name, "../tasks");
+    assert.equal(invalidSelection(params), true);
+    params.set(name, "");
+    assert.equal(invalidSelection(params), true);
+  }
+});
+
+test("task routing separates the document from its batch and the dataset from its run", () => {
+  const snapshot = { task_id: "job", batch_id: "packet", template_id: "form", resource_id: "document" };
+  assert.equal(taskDestination({ ...snapshot, kind: "PARSE" }), "packet");
+  assert.equal(taskDestination({ ...snapshot, kind: "PARSE", batch_id: null }), undefined);
+  assert.equal(taskDestination({ ...snapshot, kind: "TEMPLATE_IMPORT" }), "form");
+  for (const kind of ["FILL","PARSER_EVAL","LLM_EVAL"]) {
+    assert.equal(taskDestination({ ...snapshot, kind, resource_id: "dataset" }), "job");
+  }
+});
+
+test("resume matches unfinished originals by filename and size, independent of picker order", () => {
+  const a = { filename: "甲.pdf", size_bytes: 28, upload_status: "UPLOADING", received_parts: [2] };
+  const b = { filename: "乙.pdf", size_bytes: 32, upload_status: "UPLOADING", received_parts: [] };
+  const done = { ...a, upload_status: "READY" };
+  const files = [{ name: "乙.pdf", size: 32 }, { name: "甲.pdf", size: 28 }];
+  assert.deepEqual(matchDocuments([a,b,done], files), [b,a]);
+  assert.deepEqual(matchDocuments([done], []), []);
+  assert.equal(matchDocuments([a,b], files.slice(0,1)), undefined);
+  assert.equal(matchDocuments([a,b], [files[0],files[0]]), undefined);
+  assert.equal(matchDocuments([a,a], [files[1],files[1]]), undefined);
+  assert.equal(matchDocuments([b], [{ name: "乙.pdf", size: 31 }]), undefined);
+});
+
+test("missing static inputs are supplemented by path while application edits stay in the task", () => {
+  assert.deepEqual(correctionTarget("company.ein", "field"), { profile_field_id: "field" });
+  assert.deepEqual(correctionTarget("address.registered.agent"), { standard_path: "address.registered.agent" });
+  for (const path of ["", "application.requested_service", "ad_hoc.number"]) assert.equal(correctionTarget(path), undefined);
+  const app = "application.requested_service";
+  const paths = applicationPaths([{ field_paths: ["company.ein", app] }, { field_paths: [app] }]);
+  assert.deepEqual(paths, [app]);
+  assert.deepEqual(applicationChanges({ [app]: " 项目 ", "company.ein": "invalid", "application.reason": " " }),
+    { [app]: { value: "项目", evidence: [] } });
+});
+
+test("grant payloads restrict administrator and batch scopes and support clearing expiry", () => {
+  const expiry = "2030-01-01T00:00:00Z";
+  const admin = grantPayload("ADMIN","company","c",["b"],true,expiry,false);
+  assert.equal(admin.company_id, null);
+  assert.equal(admin.expires_at, "2030-01-01T00:00:00.000Z");
+  assert.deepEqual(admin.permissions, ["eval.trace.read"]);
+  const operator = grantPayload("OPERATOR","company","c",["b"],true,"",false);
+  assert.equal(operator.company_id, "c");
+  assert.deepEqual(operator.permissions, ["sensitive.download"]);
+  assert.deepEqual(grantPayload("REVIEWER","batch","c",["a","b"],true,"",true),
+    { permissions: ["sensitive.download","batch:a","batch:b"], expires_at: null, clear_expires_at: true });
+  assert.throws(() => grantPayload("REVIEWER","batch","",[],false,"",false));
+});
+
+test("rejected and replacement copies block freezing until independent approval", () => {
+  for (const release_decision of ["REJECT", null]) {
+    assert.ok(sampleNeedsReview({ redacted_copy: true, release_decision }));
+  }
+  assert.equal(sampleNeedsReview({ redacted_copy: true, release_decision: "APPROVE" }), false);
+  assert.equal(sampleNeedsReview({ redacted_copy: false }), false);
+  assert.equal(actionName({ action: "EVAL_SAMPLE_RELEASE_REVIEW" }), "脱敏副本复核");
+  assert.equal(actionName({ action: "FEEDBACK_REVIEWED", resource_type: "EVAL_SAMPLE" }), "脱敏副本复核决定");
+  assert.equal(reasonLabel("PII_RESIDUE_FOUND"), "残留个人信息");
+  assert.equal(allowed("ALLOWED"), true);
+  assert.equal(allowed("DENY"), false);
+});
+
+test("API issues retain backend detail and localize field references without leaking identifiers", () => {
+  const id = "123e4567-e89b-12d3-a456-426614174000";
+  const detail = "Required template field 'field_1' must be mapped before publish";
+  const error = new ApiError(422, "TEMPLATE_MAPPING_INVALID", detail, [
+    { scope: "FIELD", ref_id: id, code: "TEMPLATE_MAPPING_INVALID" },
+  ]);
+  assert.equal(error.backendMessage, detail);
+  assert.equal(error.issues[0].ref_id, id);
+  assert.match(errorText(error, { [id]: "注册代理" }), /必填项.*注册代理/);
+  assert.doesNotMatch(errorText(error), /123e4567|field_1/);
+  assert.match(errorText(new ApiError(400,"REQ_INVALID","封包尚未完成")), /封包尚未完成/);
+  assert.doesNotMatch(errorText(new ApiError(400,"REQ_INVALID",'{"message":"原始报文"}')), /原始报文/);
 });

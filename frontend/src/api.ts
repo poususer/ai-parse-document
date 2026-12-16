@@ -2,11 +2,19 @@ export interface User {
   user_id: string;
   roles: ("OPERATOR" | "REVIEWER" | "ADMIN")[];
   company_ids: string[];
+  has_org_scope: boolean;
+  batch_ids: string[];
+  capabilities: {
+    can_manage_roles: boolean; can_review_redacted_copy: boolean; can_manage_eval: boolean;
+    can_fill: boolean; can_upload_batch: boolean; can_create_company: boolean;
+    can_correct_profile: boolean; can_resolve_company: boolean;
+  };
 }
 
 const messages: Record<string, string> = {
   AUTH_REQUIRED: "身份验证失败，请重新登录。",
   AUTH_FORBIDDEN: "当前身份没有此操作权限。",
+  POLICY_EGRESS_DENIED: "资料未通过安全核验，请联系管理员核查。",
   REQ_VERSION_CONFLICT: "资料已被修改，请对照最新版本后再提交。",
   REQ_INVALID: "请检查必填项及内容格式。",
   REQ_IN_PROGRESS: "请求正在处理中，请稍后刷新。",
@@ -14,6 +22,10 @@ const messages: Record<string, string> = {
   RESOURCE_NOT_FOUND: "资料不存在或不在授权范围内。",
   TEMPLATE_MAPPING_INVALID: "映射、转换或默认条件不符合模板规则。",
   TEMPLATE_UNSUPPORTED: "仅支持可填写的表单模板。",
+  FIELD_REQUIRED_MISSING: "必填项缺少依据，请补录或补传资料。",
+  UPLOAD_EXPIRED: "批次已过期，请新建批次。",
+  UPLOAD_INCOMPLETE: "文件分片不完整，请续传。",
+  REQ_PRECONDITION: "请重新读取最新版本。",
   FIELD_EVIDENCE_INVALID: "原件证据与修正内容不符。",
   UPLOAD_FORMAT: "文件格式不受支持。",
   UPLOAD_LIMIT: "文件大小或数量超出上限。",
@@ -22,15 +34,69 @@ const messages: Record<string, string> = {
   PDF_VERIFY_FAILED: "成品校验未通过。",
   SYS_RATE_LIMITED: "请求过于频繁，请稍后重试。",
 };
+interface Issue { scope: string; ref_id?: string; field_path?: string; code: string }
+const refs: Record<string, string> = {
+  company_id: "公司", batch_id: "批次", template_id: "模板", expires_at: "到期时间", role: "角色",
+  permissions: "附加权限", evidence: "原文依据", standard_path: "补录字段", application: "申请资料",
+  sample_ref: "样本名称", gold: "真值标注", redacted_file: "脱敏副本", field_paths: "映射路径",
+};
+const scopes: Record<string, string> = {
+  REQUEST: "提交内容", DOCUMENT: "原件", BATCH: "批次", FIELD: "表单项", PAGE: "原件页", SAMPLE: "样本", TASK: "任务",
+};
+const translations: [RegExp, string][] = [
+  [/encrypted payload is invalid/i, "当前环境无法解密这份资料，请核对服务配置。"],
+  [/corrected ein/i, "联邦税号须为九位数字。"],
+  [/invalid country code/i, "请核对国家代码。"],
+  [/invalid us state code/i, "请核对美国州代码。"],
+  [/invalid zip code/i, "请核对邮政编码。"],
+  [/invalid.*date/i, "请填写明确的年月日。"],
+  [/invalid email/i, "请核对电子邮箱。"],
+  [/invalid phone/i, "请核对联系电话。"],
+  [/must be mapped before publish/i, "必填项尚未建立映射，请补齐后发布。"],
+  [/already.*grant|active grant|already.*role/i, "该用户已有此范围的角色，请修改现有授权。"],
+  [/expires_at/i, "请将到期时间设在未来。"],
+  [/release was REJECTED/i, "请移除或替换被驳回的样本。"],
+  [/redacted.*(review|release|approv)/i, "脱敏副本须通过独立复核。"],
+  [/redacted_file|SENSITIVE.*redacted/i, "请单独上传已脱敏副本。"],
+  [/gold/i, "请核对样本的真值标注、格式和来源。"],
+  [/frozen dataset|only.*draft/i, "数据集已锁定，请选择草稿版本。"],
+  [/snippet|evidence.*(page|found|match|document|artifact)/i, "请核对原件、页码及摘录，依据须来自当前档案。"],
+  [/not eligible|not correctable|only exceptions/i, "当前字段已确认，请对照最新档案。"],
+  [/standard_path/i, "请选择可补录的静态档案字段。"],
+  [/source fill task/i, "请等待原填表任务完成后再重填。"],
+  [/template.*publish/i, "请选用已发布的模板。"],
+  [/part.*missing|incomplete/i, "请补齐缺失的文件分片。"],
+  [/credential pattern/i, "提交内容含疑似凭据，请移除后重试。"],
+];
+
+function localizedMessage(code: string, message: string) {
+  if (/[\u4e00-\u9fff]/.test(message) && !/[{}[\]\n]|Bearer |[a-f0-9]{8}-[a-f0-9]{4}-/i.test(message)) {
+    return message.replace(/\b[A-Z][A-Z_]{2,}\b|\b[a-z]+[._][\w.]+/g, word => refs[word] ?? "相关内容").slice(0, 240);
+  }
+  return translations.find(([pattern]) => pattern.test(message))?.[1] ?? messages[code] ?? "请求失败，请核对所选资料及当前权限。";
+}
+
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, code: string) {
-    super(messages[code] ?? "操作未完成，请核对资料与连接后重试。");
+  issues: Issue[];
+  backendMessage: string;
+  constructor(status: number, code: string, message = "", issues: Issue[] = []) {
+    super(localizedMessage(code, message));
     this.status = status;
+    this.backendMessage = message;
+    this.issues = issues;
   }
 }
-export function errorText(error: unknown) {
-  return error instanceof ApiError ? error.message : "无法完成请求，请检查连接后重试。";
+export function errorText(error: unknown, names: Record<string, string> = {}) {
+  if (!(error instanceof ApiError)) return "无法完成请求，请检查连接后重试。";
+  const details = error.issues.map(issue => {
+    const ref = issue.ref_id ?? "";
+    const label = names[ref] ?? names[issue.field_path ?? ""] ?? refs[ref] ?? scopes[issue.scope] ?? "相关资料";
+    const reason = messages[issue.code];
+    if (issue.scope === "REQUEST" && label === scopes.REQUEST && !reason) return "";
+    return reason && reason !== error.message ? label + " · " + reason : label;
+  });
+  return [error.message, ...new Set(details.filter(Boolean))].join("　");
 }
 
 const prefix = "/api/v1";
@@ -54,7 +120,7 @@ function readCsrf() {
 }
 async function failure(response: Response) {
   const info = await response.json().catch(() => null);
-  throw new ApiError(response.status, info?.code);
+  throw new ApiError(response.status, info?.code, typeof info?.message === "string" ? info.message : "", Array.isArray(info?.errors) ? info.errors : []);
 }
 export function checkIdentity() {
   if (access && csrf !== readCsrf()) clear();

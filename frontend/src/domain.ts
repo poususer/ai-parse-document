@@ -6,7 +6,10 @@ export interface Task {
   last_event_id: string;
   cancel_requested: boolean;
 }
+export type Application = Record<string, { value: unknown; evidence: Source[] }>;
 export interface Fill extends Task {
+  batch_id: string | null;
+  application: Application;
   company_id: string | null;
   base_profile_version_id: string | null;
   template_id: string;
@@ -211,6 +214,11 @@ export const tracks = {
   LLM_EVAL: ["VALIDATE", "EXTRACT", "MAP", "SCORE", "REPORT"],
 };
 export interface Snapshot extends Task {
+  company_id?: string | null;
+  batch_id?: string | null;
+  template_id?: string | null;
+  resource_id?: string | null;
+  created_at: string;
   kind: keyof typeof tracks;
   stage: string;
   revision: number;
@@ -248,4 +256,86 @@ export function auditTrack(action: string) {
   if (action === "DOWNLOAD_ISSUED") return "签发";
   if (action === "PDF_DOWNLOAD_EXPORT") return "下载";
   return "其他";
+}
+
+export function selectedItem<T>(items: T[], id: string, key: (item: T) => string) {
+  return id ? items.find(item => key(item) === id) : items[0];
+}
+
+export function objectQuery(values: Record<string, string | undefined>) {
+  const params = new URLSearchParams();
+  for (const [name, value] of Object.entries(values)) {
+    if (value) params.set(name, value);
+  }
+  return params.toString();
+}
+
+export interface BatchDocument {
+  doc_id: string; client_ref: string; filename: string; size_bytes: number;
+  part_count: number; upload_status: string; received_parts: number[];
+}
+export interface Batch {
+  batch_id: string; company_id?: string; binding_revision: number; part_size_bytes: number;
+  status: string; sensitivity_level: string; created_at: string; expires_at: string;
+  resolution: { method: string; alert_level?: string };
+  documents: BatchDocument[];
+}
+
+export function matchDocuments(documents: BatchDocument[], files: Pick<File, "name" | "size">[]) {
+  const missing = documents.filter(d => d.upload_status !== "READY");
+  if (missing.length !== files.length) return;
+  const matches: BatchDocument[] = [];
+  for (const file of files) {
+    const candidates = missing.filter(doc => doc.filename === file.name && doc.size_bytes === file.size);
+    if (candidates.length !== 1 || matches.includes(candidates[0]!)) return;
+    matches.push(candidates[0]!);
+  }
+  return matches;
+}
+
+export function correctionTarget(path: string, id?: string) {
+  if (!path || /^(application|ad_hoc)\./.test(path)) return;
+  return id ? { profile_field_id: id } : { standard_path: path };
+}
+
+export function applicationChanges(edits: Record<string, string>) {
+  const result: Application = {};
+  for (const [path, input] of Object.entries(edits)) {
+    if (path.startsWith("application.") && input.trim()) result[path] = { value: input.trim(), evidence: [] };
+  }
+  return result;
+}
+
+export function applicationPaths(fields: Mapping[]) {
+  return [...new Set(fields.flatMap(f => f.field_paths).filter(path => path.startsWith("application.")))];
+}
+
+export function grantPayload(role: string, scope: string, company: string, ids: string[], extra: boolean, until: string, edit: boolean) {
+  const permissions = extra ? [role === "ADMIN" ? "eval.trace.read" : "sensitive.download"] : [];
+  if (role === "REVIEWER" && scope === "batch") {
+    if (!ids.length) throw new Error("请选择复核批次");
+    permissions.push(...ids.map(id => "batch:" + id));
+  }
+  const expires_at = until ? new Date(until).toISOString() : null;
+  if (edit) return { permissions, expires_at, clear_expires_at: !until };
+  return { code: role, company_id: role !== "ADMIN" && scope === "company" ? company : null, permissions, expires_at };
+}
+
+export function invalidSelection(params: URLSearchParams) {
+  return [...params].some(([key, value]) => key.endsWith("_id") &&
+    (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value) || params.getAll(key).length !== 1));
+}
+
+export function sampleNeedsReview(sample: { redacted_copy: boolean; release_decision?: string }) {
+  return sample.release_decision === "REJECT" || (sample.redacted_copy && sample.release_decision !== "APPROVE");
+}
+
+export function taskDestination(task: Snapshot) {
+  switch (task.kind) {
+    case "PARSE": return task.batch_id ?? undefined;
+    case "TEMPLATE_IMPORT": return task.template_id || task.resource_id;
+    case "FILL":
+    case "PARSER_EVAL":
+    case "LLM_EVAL": return task.task_id;
+  }
 }

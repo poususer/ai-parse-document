@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowUpRight, RotateCcw, ShieldCheck } from "lucide-react";
 import { get, list, pages, write } from "./api";
 import { canPromote, hasResult, pendingTask, type GateReport, type Task, type Version } from "./domain";
-import { Button, Choice, Dialog, Loading, Stepper, TextBox, percent, rise, safeText, statusText, useData, useRequest } from "./ui";
+import { Unavailable, useSelection, Button, Choice, Dialog, Loading, Stepper, TextBox, percent, rise, safeText, statusText, useData, useRequest } from "./ui";
 import { Progress } from "./Tasks";
 
 function Gauge({ score, passed, title, note }: { score: number | null; passed: boolean; title: string; note: string }) {
@@ -54,6 +54,18 @@ interface Point extends Combination {
   task_id: string; total_score: number | null; combination_key: string; created_at: string;
 }
 const reasons: Record<string,string> = {
+  UNAUTHORIZED_EGRESS_DETECTED: "检测到未授权外发", DYNAMIC_FIELD_MISFILLED: "任务专属项误填",
+  UNGROUNDED_KEY_NUMBER_DETECTED: "关键数字缺少依据", SECURITY_POLICY_VIOLATION: "安全策略未通过",
+  BASELINE_SELF_REFERENCE: "基线与候选相同", SCHEMA_PASS_RATE_BELOW_GATE: "结构校验通过率不足",
+  NORMALIZED_MATCH_BELOW_GATE: "规范值匹配率不足", HALLUCINATION_ABOVE_GATE: "无依据生成率超限",
+  GROUNDING_BELOW_GATE: "证据一致率不足", P95_LATENCY_RATIO_ABOVE_GATE: "较慢请求耗时超限",
+  FIELD_F1_DROP_ABOVE_GATE: "字段综合分下降过多", FILL_ACCURACY_DROP_ABOVE_GATE: "填表准确率下降过多",
+  COST_PER_PACKAGE_ABOVE_GATE: "单包成本超限", COST_BASELINE_RATIO_ABOVE_GATE: "相对基线成本超限",
+  REGRESSION_TASKS_INCOMPLETE: "回归任务未完成", REQUIRED_LAYERS_MISSING: "评测分层缺失",
+  BLIND_JUDGE_INCOMPLETE: "盲评未完成", INSUFFICIENT_CRITICAL_FIELD_OBSERVATIONS: "关键字段样本不足",
+  INSUFFICIENT_ABSTENTION_OBSERVATIONS: "留空样本不足", MISSING_DENOMINATOR: "指标缺少统计基数",
+  MISSING_EVAL_SCORES: "缺少评测得分", RULE_SCORE_MISSING: "缺少规则评分",
+  GOLDEN_SCORE_MISSING: "缺少真值评分", JUDGE_SCORE_MISSING: "缺少裁判评分",
   CRITICAL_HALLUCINATION_DETECTED: "关键字段缺少依据", ABSTENTION_BELOW_GATE: "留空准确率低于门槛",
   HALLUCINATION_RATE_EXCEEDED: "无依据生成率超限", BASELINE_MISSING: "缺少基线",
   INSUFFICIENT_COVERAGE: "样本覆盖不足", TOTAL_SCORE_BELOW_GATE: "总分不足",
@@ -76,18 +88,28 @@ async function loadQuality() {
 type Library = Awaited<ReturnType<typeof loadQuality>>;
 type Section = "模型回归" | "解析对比" | "门禁依据";
 export function Quality({ initial, datasets }: {
-  initial?: { id: string; model: boolean }; datasets: () => void;
+  initial: URLSearchParams; datasets: (id?: string) => void;
 }) {
   const library = useData("quality", loadQuality);
-  const [section, setSection] = useState<Section | undefined>(initial && (initial.model ? "模型回归" : "解析对比"));
-  const [selected, setSelected] = useState(initial?.id ?? "");
-  if (!library.data) return <Loading {...library} />;
+  const [section, setSection] = useState<Section | undefined>(initial.get("mode") === "parser" ? "解析对比" :
+    initial.get("mode") === "model" ? "模型回归" : undefined);
+  const [selected, setSelected] = useState(initial.get("run_id") ?? "");
   const data = library.data;
-  const tab = section ?? (data.llm.length ? "模型回归" : "解析对比");
-  const runs = tab === "解析对比" ? data.parser : data.llm;
-  const active = runs.find(r => r.task_id === selected) ?? runs.find(r => r.mode === "REGRESSION") ?? runs[0];
-  return <Reading key={active?.task_id ?? tab} {...{ data, active, tab, runs }} reload={library.reload}
-    datasets={datasets} change={setSection} choose={setSelected} />;
+  const parser = data?.parser ?? [];
+  const llm = data?.llm ?? [];
+  const tab = section ?? (parser.some(run => run.task_id === selected) || !llm.length ? "解析对比" : "模型回归");
+  const runs = tab === "解析对比" ? parser : llm;
+  const active = selected ? runs.find(r => r.task_id === selected) : runs.find(r => r.mode === "REGRESSION") ?? runs[0];
+  useEffect(() => { if (!selected && active) setSelected(active.task_id); }, [active, selected]);
+  useSelection("quality", { run_id: selected || active?.task_id, mode: tab === "解析对比" ? "parser" : "model" }, !!data);
+  if (!data) return <Loading {...library} />;
+  if (selected && !active) return <Unavailable label="评测记录" reset={() => setSelected("")} />;
+  const change = (next: Section) => {
+    if ((tab === "解析对比") !== (next === "解析对比")) setSelected("");
+    setSection(next);
+  };
+  return <Reading key={active?.task_id ?? tab} {...{ data, active, tab, runs }}
+    reload={library.reload} datasets={() => datasets(active?.dataset_id)} change={change} choose={setSelected} />;
 }
 
 function Reading({ datasets, data, active, runs, tab, reload, change, choose }: {
@@ -152,6 +174,13 @@ function Reading({ datasets, data, active, runs, tab, reload, change, choose }: 
     reload();
   };
   const gateReasons = verdict ? [...verdict.hard_failure_reasons, ...verdict.threshold_failure_reasons, ...verdict.insufficient_reasons] : [];
+  const first = gateReasons[0]?.split(/[ :]/)[0];
+  const blocker = parser ? "请选择离线模型回归" : !report ? "等待完整的离线回归报告" :
+    report.mode !== "REGRESSION" ? "在线质检无法审批切流" :
+    first ? reasons[first] ?? "门禁条件未满足" : report.gate_mode !== "ENFORCE" ? "当前策略仅出报告" :
+    !deployed?.rollbackable ? "缺少可回滚的生效基线" : !candidate ? "缺少候选版本配置" :
+    candidate.version_id === deployed.version_id ? "该候选已生效" : "回归或候选组合未通过强制门禁";
+  const inspect = !parser && !!first && !/BASELINE|MISSING|INSUFFICIENT/.test(first);
   return <>
     <header className="top">
       <div><h1>评测与门禁</h1><small>{active ? date(active.created_at) + " · " + statusText(detail?.status ?? active.status) : "暂无本类运行"}</small></div>
@@ -175,7 +204,7 @@ function Reading({ datasets, data, active, runs, tab, reload, change, choose }: 
             tab === "门禁依据" ? <>
               <h3>{report?.gate_mode === "ENFORCE" ? "强制执行" : report ? "仅出报告" : "暂无回归判定"}</h3>
               <p>{promote ? "离线回归通过，可审批切流。" : "审批需通过强制门禁的离线回归报告、完整候选配置和可回滚基线。"}</p>
-              {gateReasons.map((r,i) => <strong className="bad" key={i}>{reasons[r.split(" ")[0]!] ?? "评测条件未满足"}</strong>)}
+              {gateReasons.map((r,i) => <strong className="bad" key={i}>{reasons[r.split(/[ :]/)[0]!] ?? "评测条件未满足"}</strong>)}
             </> : item ? <>
               <div className="row spread"><strong>{safeText(parser ? item.parser_version : item.model_name)}</strong>
                 <Stepper index={index} count={report!.items.length} unit="组" onChange={setIndex} /></div>
@@ -189,6 +218,10 @@ function Reading({ datasets, data, active, runs, tab, reload, change, choose }: 
             {!item?.purpose && <Button onClick={() => setPanel("history")}>切换用途</Button>}</div>
           <h2>{versionLabel(deployed)}</h2>
           <p>候选版本　{versionLabel(candidate)}</p>
+          {!promote && <div className="row spread wrap"><small className="warn">{blocker}</small>
+            {parser ? <Button onClick={() => change("模型回归")}>查看回归</Button> :
+              inspect && active ? <Button onClick={() => setPanel("samples")}>核查样本</Button> :
+                <Button onClick={datasets}>补基线或重跑</Button>}</div>}
           <div className="row decision">
             <Button className="primary" disabled={!promote} onClick={() => setPanel("approve")}>审批切流<ArrowUpRight /></Button>
             <Button className="light" disabled={!deployed || !historyTarget} onClick={() => setPanel("rollback")}><RotateCcw />回滚</Button>

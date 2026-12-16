@@ -1,20 +1,23 @@
 import { useState } from "react";
 import { Check, Circle, Download, ShieldAlert } from "lucide-react";
 import { download, get, list, read, write } from "./api";
-import { formatBusinessValue, sources, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
+import { applicationChanges, applicationPaths, correctionEvidence, correctionTarget, formatBusinessValue, sources,
+  type Application, type Batch, type Mapping, type Task, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
 import type { Book } from "./Workbench";
 import { Page } from "./Paper";
-import { pathName } from "./mapping";
-import { Button, Choice, Dialog, Loading, Stepper, TextBox, percent, safeText, useData, useRequest } from "./ui";
+import { fieldName, pathName, standardPaths, templateName } from "./mapping";
+import { Button, Choice, Dialog, Loading, Stepper, Switch, TextBox, percent, safeText, useData, useRequest } from "./ui";
 
-export type Panel = "tasks" | "preview" | "zoom" | "catalog" | "defaults" | "sign" | "edit" | "report" | "source";
+export type Panel = "tasks" | "preview" | "zoom" | "catalog" | "defaults" | "sign" | "edit" | "application" | "report" | "source";
 interface Props {
   panel: Panel; book: Book; field?: Located; sheet?: Sheet; source: number; alerts: string[];
-  defaults: Located[]; operator: boolean; reviewer: boolean;
+  defaults: Located[]; operator: boolean; companyName: string; upload?: () => void; resolve: (field: Located) => void;
   close: () => void; open: (id: string) => void; select: (item: Located) => void;
 }
-export function ReviewPanel({ panel, book, field, sheet, source, alerts, defaults, operator, reviewer, close, open, select }: Props) {
+export function ReviewPanel({ panel, book, field, sheet, source, alerts, defaults, operator, companyName, upload, resolve, close, open, select }: Props) {
   const { task, report, sheets, fields } = book;
+  const redFields = fields.filter(f => f.alert_level === "RED");
+  const [confirmed, confirmIdentity] = useState(false);
   const [checked, setChecked] = useState<number[]>([]);
   const [page, setPage] = useState(sheet ? sheets.indexOf(sheet) : 0);
   const [query, setQuery] = useState("");
@@ -43,7 +46,7 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
     <p>已核验 {report.summary.verified_count} 项，留空 {report.summary.blank_count} 项，写入失败 {report.summary.failed_count} 项。
       另有 {report.uncovered_documents.length} 份资料未覆盖。</p>
     {report.missing_required.length > 0 && <div className="notice">缺少必填资料
-      {fields.filter(f => report.missing_required.includes(f.field_id)).map(f =>
+      {fields.filter(f => report.missing_required.includes(f.field_id) || report.missing_required.includes(f.template_field_id)).map(f =>
         <Button className="line" key={f.field_id} onClick={() => select(f)}>{f.name}</Button>)}
     </div>}
     <h3>异文 · {report.conflicts.length} 组</h3>
@@ -68,22 +71,39 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
       })}>确认并生成派生稿</Button>}
   </Dialog>;
   if (panel === "sign") return <Dialog title="签发成品" close={dismiss}>
+    <div className="notice"><strong>{companyName || "尚未确认公司归属"}</strong>
+      {templateName(book.template)}
+      <Switch label="已核对公司与模板版本" checked={confirmed} disabled={pending || !companyName} onChange={confirmIdentity} />
+    </div>
     {alerts.length > 0 && <h3 className="row bad"><ShieldAlert />请逐项核查红警 · {checked.length} / {alerts.length}</h3>}
-    <div className="scroll">{alerts.map((label,i) =>
-      <Button className="line" key={i} aria-pressed={checked.includes(i)} disabled={pending}
-        onClick={() => setChecked(old => old.includes(i) ? old.filter(n => n !== i) : [...old,i])}>
-        {checked.includes(i) ? <Check /> : <Circle />}<div>{formatBusinessValue(label, "")}</div>
-      </Button>)}</div>
+    <div className="scroll">{alerts.map((label,i) => {
+      const item = redFields[i];
+      return <div className="alert-check" key={i}>
+        <Button className="line" aria-pressed={checked.includes(i)} disabled={pending}
+          onClick={() => setChecked(old => old.includes(i) ? old.filter(n => n !== i) : [...old,i])}>
+          {checked.includes(i) ? <Check /> : <Circle />}<div>{formatBusinessValue(label, "")}</div>
+        </Button>
+        {item && <Button className="light" disabled={pending} onClick={() => resolve(item)}>原地解决</Button>}
+      </div>;
+    })}</div>
+    {!!alerts.length && upload && <Button disabled={pending} onClick={upload}>去补传资料</Button>}
     <p>签发后将下载正式 PDF，系统会记录本次导出。</p>
     {message && <p role="status">{message}</p>}
-    <Button className="dark" disabled={!task.pdf_available || pending || alerts.length !== checked.length}
+    <Button className="dark" disabled={!confirmed || !companyName || !task.pdf_available || pending || alerts.length !== checked.length}
       onClick={() => void run(async () => {
         await download(task.task_id, alerts.length > 0);
         setMessage("文件校验通过，已开始下载。");
       })}><Download />签发并下载</Button>
   </Dialog>;
   if (panel === "source" && field) return <Evidence records={sources(field)} initial={source} close={close} />;
-  if (panel === "edit" && reviewer && field && task.company_id) return <Correction company={task.company_id} field={field} close={close} />;
+  const refill = async (application: Application) => {
+    const next = await write<Task>(book.path + "/application", { application, use_latest_profile: true }, undefined, "PATCH");
+    open(next.task_id);
+  };
+  if (panel === "application") return <ApplicationDialog maps={book.maps} current={task.application ?? {}}
+    submit={refill} close={close} upload={upload} />;
+  if (panel === "edit" && field && task.company_id) return <Correction company={task.company_id}
+    paths={profilePaths(field)} title={field.name} close={close} upload={upload} refill={() => refill({})} />;
   if (!sheets[page]) return null;
   return <Dialog title="水印预览" close={close} wide>
     <div className={"proof" + (panel === "zoom" ? " large" : "")}>
@@ -105,7 +125,7 @@ export function SourcePreview({ records, index, setIndex }: {
 }) {
   const source = records[index]!;
   const path = "/documents/" + source.doc_id;
-  const data = useData(path + ":" + index, async () => {
+  const data = useData(path + ":" + source.page + ":" + index + ":" + source.artifact_id, async () => {
     const params = source.artifact_id ? "?artifact_id=" + encodeURIComponent(source.artifact_id) : "";
     const [preview, page] = await Promise.all([
       get<Preview>(path + "/preview"),
@@ -133,55 +153,132 @@ export interface ProfileField {
   conflicts: Conflict[];
   evidence: Source[];
 }
-function Correction({ company, field, close }: { company: string; field: Located; close: () => void }) {
-  const path = "/companies/" + company;
+
+export function profilePaths(field: Located) {
+  return [...new Set([...field.inputs.map(i => i.field_path), ...field.mapping?.field_paths ?? []])]
+    .filter(path => correctionTarget(path));
+}
+
+export function ApplicationDialog({ maps, current, submit, close, upload }: {
+  maps: Mapping[]; current?: Application; submit: (values: Application) => Promise<void>;
+  close: () => void; upload?: () => void;
+}) {
+  const paths = [...new Set([...applicationPaths(maps), ...Object.keys(current ?? {})])];
+  const [edits, change] = useState<Record<string, string>>({});
+  const labels = Object.fromEntries(paths.map(path => {
+    const field = maps.find(m => m.field_paths.includes(path));
+    return [path, standardPaths[path] ?? (field ? fieldName(field, maps.indexOf(field)) : pathName(path))];
+  }));
+  const { run, pending, message } = useRequest(labels);
+  const values = applicationChanges(edits);
+  return <Dialog title="本次申请资料" close={() => { if (!pending) close(); }}>
+    <p>仅用于本次成品。{current ? "留空沿用原值，修改后按最新档案重填。" : "请补齐模板所需的申请信息。"}</p>
+    {paths.map(path => <TextBox key={path} label={labels[path]!} disabled={pending}
+      placeholder={formatBusinessValue(current?.[path]?.value, "待补录")} value={edits[path] ?? ""}
+      change={value => change({ ...edits, [path]: value })} />)}
+    {message && <p role="alert">{message}</p>}
+    {upload && <Button disabled={pending} onClick={upload}>去补传资料</Button>}
+    <Button className="primary" disabled={pending || (!!current && !Object.keys(values).length)}
+      onClick={() => void run(() => submit(values))}>{current ? "更新申请并重填" : "确认发起填表"}</Button>
+  </Dialog>;
+}
+
+export function needsReview(item: ProfileField) {
+  return item.alert_level !== "GREEN" || ["LOW_CONFIDENCE","MISSING","CONFLICT"].includes(item.confirmation_status);
+}
+
+export function Correction({ company, paths, title, close, refill, saved, upload }: {
+  company: string; paths: string[]; title: string; close: () => void; upload?: () => void;
+  refill?: (profile: Profile) => Promise<void>; saved?: (profile: Profile) => void;
+}) {
+  const root = "/companies/" + company;
   const data = useData(company, async () => {
-    const { data: profile, etag } = await read<Profile>(path + "/profile");
-    const inputs = await list<ProfileField>(`${path}/profile-versions/${profile.profile_version_id}/fields`);
-    return { profile, etag, inputs: inputs.filter(input => field.inputs.some(i => i.field_path === input.field_path) &&
-      (input.alert_level !== "GREEN" || ["LOW_CONFIDENCE","MISSING","CONFLICT"].includes(input.confirmation_status))) };
+    const { data: profile, etag } = await read<Profile>(root + "/profile");
+    const fields = await list<ProfileField>(root + "/profile-versions/" + profile.profile_version_id + "/fields");
+    const eligible = paths.filter(path => {
+      const existing = fields.find(f => f.field_path === path);
+      return correctionTarget(path) && (!existing || needsReview(existing));
+    });
+    return { profile, etag, fields, eligible };
   });
-  const [target, setTarget] = useState(field.inputs[0]?.field_path ?? "");
-  const [candidate, setCandidate] = useState<Source>();
+  const current = data.data;
+  const [choice, choose] = useState("");
+  const target = choice || current?.eligible[0] || "";
+  const item = current?.fields.find(f => f.field_path === target);
+  const [index, setIndex] = useState(0);
+  const [manual, setManual] = useState(false);
+  const [doc, setDoc] = useState("");
+  const [page, setPage] = useState("1");
+  const [snippet, setSnippet] = useState("");
   const [value, setValue] = useState("");
   const [reason, setReason] = useState("");
-  const [done, setDone] = useState(0);
-  const { pending, message, run, conflict, setMessage } = useRequest();
-  const current = data.data;
-  const item = current?.inputs.find(input => input.field_path === target);
-  const alternatives = item?.conflicts.flatMap(c => c.candidates)
-    .filter(c => c.evidence_snippet && c.normalized_value != null) ?? [];
-  const evidence = candidate ? [{
-    doc_id: candidate.doc_id, page: candidate.page, element_id: candidate.element_id,
-    evidence_snippet: candidate.evidence_snippet,
-  }] : item?.evidence.length ? item.evidence : field.evidence;
-  return <Dialog title="复核当前档案" close={() => { if (!pending) close(); }}>
-    {!current ? <Loading {...data} /> : done ? <p>已保存为第 {done} 版档案。重新发起填表可生成新成品。</p> : <>
-      <h3>第 {current.profile.version_no} 版 · {field.name}</h3>
-      <Choice label="修正项" options={Object.fromEntries(current.inputs.map(i => [i.field_path,pathName(i.field_path)]))}
-        value={target} change={next => { setTarget(next); setValue(""); setCandidate(undefined); }} />
-      {item && <p>当前值　{typeof item.normalized_value === "string" ? formatBusinessValue(item.normalized_value) : "请核对原件"}</p>}
-      {alternatives.length > 0 && <div className="notice">
-        <strong>选用异文依据</strong>
-        {alternatives.map((record, i) => <Button key={i} className="line" aria-pressed={candidate === record}
-          onClick={() => { setCandidate(record); setValue(record.normalized_value!); }}>
-          <div>{formatBusinessValue(record.normalized_value)}<small>第 {record.page} 页 · {safeText(record.evidence_snippet)}</small></div>
-        </Button>)}
-        {candidate && <Button onClick={() => setCandidate(undefined)}>恢复档案依据</Button>}
+  const [done, setDone] = useState<Profile>();
+  const { pending, message, run, conflict, setMessage } = useRequest({ [target]: pathName(target) });
+  const records = item ? [...item.conflicts.flatMap(c => c.candidates), ...item.evidence]
+    .filter(e => e.evidence_snippet || e.bbox) : [];
+  const custom = manual || !records.length;
+  const batch = current?.profile.batch_id;
+  const documents = useData(batch ?? "", async () => batch ? (await get<Batch>("/batches/" + batch)).documents : []);
+  const options = Object.fromEntries((documents.data ?? []).map((d,i) => [d.doc_id, safeText(d.filename) || "资料 " + (i+1)]));
+  for (const f of current?.fields ?? []) {
+    for (const e of f.evidence) options[e.doc_id] ??= "档案原件 " + (Object.keys(options).length + 1);
+  }
+  const sourceId = doc || (documents.data || documents.error ? Object.keys(options)[0] : undefined);
+  const manualSource = sourceId && options[sourceId] && /^[1-9]\d*$/.test(page)
+    ? { doc_id: sourceId, page: Number(page), evidence_snippet: snippet.trim() } : undefined;
+  const source: Source | undefined = custom ? manualSource : records[index];
+  const destination = correctionTarget(target, item?.profile_field_id);
+  const dismiss = () => {
+    if (pending) return;
+    if (done) saved?.(done);
+    close();
+  };
+  const save = async () => {
+    if (!current?.eligible.includes(target) || !destination || !source) return;
+    const result = await write<Profile>(root + "/corrections", {
+      base_profile_version_id: current.profile.profile_version_id, ...destination,
+      new_value: value.trim(), reason: reason.trim(), evidence: [correctionEvidence(source)],
+    }, current.etag);
+    setDone(result);
+  };
+  return <Dialog wide title={done ? "新版档案已保存" : title} close={dismiss}>
+    {!current ? <Loading {...data} /> : done ? <>
+      <p>已保存为第 {done.version_no} 版档案。</p>
+      {refill && <Button className="primary" disabled={pending} onClick={() => void run(() => refill(done))}>用新版档案重填</Button>}
+      <Button disabled={pending} onClick={dismiss}>完成</Button>
+    </> : !current.eligible.includes(target) ? <>
+      <p>该项在当前档案中已确认，请核对新版档案或补传资料。</p>
+      {refill && <Button className="primary" disabled={pending} onClick={() => void run(() => refill(current.profile))}>用新版档案重填</Button>}
+    </> :
+      <div className="comparison" inert={pending}>
+        <div className="grid">
+          {source && <SourcePreview key={source.doc_id + ":" + source.page} records={custom ? [source] : records}
+            index={custom ? 0 : index} setIndex={i => { setIndex(i); setValue(""); }} />}
+          {custom && <>
+            {!documents.data && <Loading {...documents} />}
+            <Choice label="原件" options={options} value={sourceId ?? ""} change={id => { setDoc(id); setPage("1"); setSnippet(""); }} />
+            <TextBox label="证据页码" inputMode="numeric" value={page} change={v => { setPage(v); setSnippet(""); }} />
+            <TextBox label="原文摘录" value={snippet} change={setSnippet} />
+          </>}
+          {!!records.length && <Button onClick={() => setManual(!manual)}>{custom ? "使用已有依据" : "另选原件"}</Button>}
+        </div>
+        <div className="grid">
+          <small>当前档案 · 第 {current.profile.version_no} 版</small>
+          <Choice label="纠错或补录项" options={Object.fromEntries(current.eligible.map((path,i) =>
+            [path, standardPaths[path] ?? title + " · 第 " + (i+1) + " 项"]))}
+            value={target} change={path => { choose(path); setIndex(0); setValue(""); setManual(false); setSnippet(""); }} />
+          <p>当前值　{formatBusinessValue(item?.normalized_value)}</p>
+          {source?.normalized_value && <Button className="light" onClick={() => setValue(String(source.normalized_value))}>采用此项异文</Button>}
+          <TextBox label={item ? "修正为" : "补录值"} value={value} change={setValue} />
+          <TextBox label="处理理由" value={reason} change={setReason} />
+          {conflict && message ? <Button className="light" onClick={() => {
+            choose(target); setIndex(0); setDoc(""); data.reload(); setMessage("");
+          }}>保留输入并对照新版</Button> :
+            <Button className="primary" disabled={!source || (custom && !snippet.trim()) || !value.trim() || !reason.trim()}
+              onClick={() => void run(save)}>保存为新版档案</Button>}
+        </div>
       </div>}
-      {evidence.map((e,i) => <blockquote key={i}>{safeText(e.evidence_snippet)}</blockquote>)}
-      <TextBox label="修正为" value={value} change={setValue} />
-      <TextBox label="修正依据" value={reason} change={setReason} />
-      {message && <p role="alert">{message}</p>}
-      {conflict && message ? <Button className="light" onClick={() => { setCandidate(undefined); data.reload(); setMessage(""); }}>保留输入并对照新版</Button> :
-        <Button className="primary" disabled={pending || !item || !value.trim() || !reason.trim() || !evidence.length}
-          onClick={() => void run(async () => {
-            const result = await write<Profile>(path + "/corrections", {
-              base_profile_version_id: current.profile.profile_version_id, profile_field_id: item!.profile_field_id,
-              new_value: value.trim(), reason: reason.trim(), evidence,
-            }, current.etag);
-            setDone(result.version_no);
-          })}>确认修正</Button>}
-    </>}
+    {message && <p role="alert">{message}</p>}
+    {upload && !done && <Button disabled={pending} onClick={upload}>去补传资料</Button>}
   </Dialog>;
 }

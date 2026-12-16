@@ -7,6 +7,24 @@
   & .archive .reading .choice { background: #fff; box-shadow: var(--lift); }
   & .archive .reading .choice > .line { padding: 17px; }
   & .archive .reading .primary, & .registry .primary { min-height: 52px; }
+  & .alert-check {
+    display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 8px; margin-block: 6px;
+    & .light { font-size: 13px; color: var(--blue); }
+  }
+  & .batch-list {
+    max-height: 50vh; overflow: auto; padding: 4px;
+    & .line { background: white; box-shadow: var(--lift); border-radius: 14px; }
+    & .line:hover { background: #eaf0ff; }
+    & svg { color: var(--blue); }
+  }
+  & .filters {
+    display: grid; align-items: start; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%,240px),1fr));
+    & > * { min-width: 0; }
+    & .primary { align-self: end; min-height: 44px; }
+  }
+  & .chronology .btn { font-size: 12px; color: var(--blue); min-height: 28px; padding: 0; white-space: normal; }
+  & .decision.wrap .btn { padding-inline: clamp(10px,1.25vw,22px); }
+  & .decision.wrap .btn:nth-child(3) { color: var(--blue); font-size: 13px; padding: 0; }
   & .archive-file {
     width: min(71%,53vh,510px); position: relative; isolation: isolate;
     & .folder { inset: -1% -1% -2% -9%; transform: rotate(-5deg); }

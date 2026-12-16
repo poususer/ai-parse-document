@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowRight, Check, RefreshCw, StopCircle } from "lucide-react";
 import { ApiError, get, list, read, request, write, type User } from "./api";
-import { hasResult, latestSnapshot, pendingTask, progressUpdate, taskPosition, type Snapshot, type Task } from "./domain";
-import { Button, Loading, Stepper, rise, spring, statusText, useData, useRequest } from "./ui";
+import { hasResult, taskDestination, objectQuery, type Company, latestSnapshot, pendingTask, progressUpdate, taskPosition, type Snapshot, type Task } from "./domain";
+import { Button, Choice, Dialog, TextBox, Unavailable, useSelection, safeText, Loading, Stepper, rise, spring, statusText, useData, useRequest } from "./ui";
 
 async function watch(id: string, signal: AbortSignal, notify: (task: Snapshot) => void) {
   const path = "/tasks/" + id;
@@ -102,28 +102,68 @@ interface CenterProps {
   user: User;
   openFill: (id: string) => void;
   openRun: (id: string, model: boolean) => void;
-  templates: () => void;
-  intake: () => void;
+  templates: (id: string) => void;
+  intake: (id: string) => void;
+  initial: URLSearchParams;
 }
+interface Filters { kind: string; status: string; company_id: string; keyword: string }
+const empty: Filters = { kind: "", status: "", company_id: "", keyword: "" };
 
 export function Tasks(props: CenterProps) {
-  const library = useData("tasks", () => list<Snapshot>("/tasks"));
+  const [filters, setFilters] = useState<Filters>({ ...empty, company_id: props.initial.get("company_id") ?? "" });
+  const [selected, setSelected] = useState(props.initial.get("task_id") ?? "");
+  const [draft, setDraft] = useState<Filters>();
+  const { kind, status, company_id, keyword } = filters;
+  const query = objectQuery({ kind, status, company_id });
+  const path = "/tasks" + (query ? "?" + query : "");
+  const library = useData(path, async () => {
+    const [tasks, companies] = await Promise.all([list<Snapshot>(path), list<Company>("/companies")]);
+    return { tasks, companies: Object.fromEntries(companies.map(c => [c.company_id, safeText(c.display_name)])) };
+  });
+  const apply = (next: Filters) => { setFilters(next); setDraft(undefined); setSelected(""); };
   if (!library.data) return <Loading {...library} />;
-  return <Center {...props} initial={library.data} reload={library.reload} />;
+  const { tasks, companies } = library.data;
+  if (company_id && !companies[company_id]) return <Unavailable label="公司" reset={() => apply(empty)} />;
+  const filtered = !!(kind || status || company_id || keyword);
+  return <>
+    <Center key={path + keyword} {...props} {...{ selected, setSelected, filters, path, companies, tasks, filtered }}
+      edit={() => setDraft(filters)} reload={library.reload} />
+    <AnimatePresence>{draft && <Dialog title="筛选任务" close={() => setDraft(undefined)}>
+      <Choice label="业务类型" options={{ "": "所有类型", ...kinds }} value={draft.kind}
+        change={kind => setDraft({ ...draft, kind })} />
+      <Choice label="任务状态" value={draft.status} change={status => setDraft({ ...draft, status })}
+        options={{ "": "所有状态", QUEUED: "排队中", RUNNING: "处理中", SUCCEEDED: "已完成",
+          PARTIAL_SUCCESS: "部分完成", FAILED: "处理失败", CANCELLED: "已取消" }} />
+      <Choice label="公司" value={draft.company_id} options={{ "": "所有公司", ...companies }}
+        change={company_id => setDraft({ ...draft, company_id })} />
+      <TextBox label="关键词" placeholder="公司、类型、阶段、状态或日期" value={draft.keyword}
+        change={keyword => setDraft({ ...draft, keyword })} />
+      <Button className="primary" onClick={() => apply(draft)}>应用筛选</Button>
+      <Button onClick={() => apply(empty)}>清除筛选</Button>
+    </Dialog>}</AnimatePresence>
+  </>;
 }
 
-function Center({ user, openFill, openRun, templates, intake, initial, reload }: CenterProps & {
-  initial: Snapshot[]; reload: () => void;
+function Center({ user, openFill, openRun, templates, intake, tasks: initial, reload, path, filters, companies,
+  selected, setSelected, edit, filtered }: CenterProps & {
+  tasks: Snapshot[]; reload: () => void; path: string; filters: Filters; companies: Record<string,string>;
+  selected: string; setSelected: (id: string) => void; edit: () => void; filtered: boolean;
 }) {
-  const [tasks, setTasks] = useState(initial);
-  const [selected, setSelected] = useState(() => initial.find(t => pendingTask(t.status))?.task_id ?? "");
+  const [rows, setTasks] = useState(initial);
   const [failed, setFailed] = useState(false);
   const { pending, message, run, setMessage } = useRequest();
+  const keyword = filters.keyword.trim().toLowerCase();
+  const tasks = rows.filter(t => (!filters.status || t.status === filters.status) &&
+    [companies[t.company_id ?? ""], kinds[t.kind], stageLabels[t.stage], statusText(t.status), t.created_at]
+      .join(" ").toLowerCase().includes(keyword));
   const live = tasks.filter(t => pendingTask(t.status));
-  const [active, setActive] = useState(live.length > 0);
+  const chosen = tasks.find(t => t.task_id === selected);
+  const [running, setActive] = useState(chosen ? pendingTask(chosen.status) : live.length > 0);
+  const active = chosen ? pendingTask(chosen.status) : running;
   const group = active ? live : tasks.filter(t => !pendingTask(t.status));
-  const current = group.find(t => t.task_id === selected) ?? group[0];
+  const current = selected ? chosen : group[0];
   const id = current?.task_id;
+  useSelection("tasks", { task_id: selected || id, company_id: filters.company_id });
   const observe = (next: Snapshot) => {
     setTasks(before => before.map(t => t.task_id === next.task_id ? latestSnapshot(t, next) : t));
   };
@@ -143,7 +183,7 @@ function Center({ user, openFill, openRun, templates, intake, initial, reload }:
     let timer: number;
     async function sync() {
       try {
-        const all = await list<Snapshot>("/tasks");
+        const all = await list<Snapshot>(path);
         if (closed) return;
         setTasks(before => {
           const known = new Map(before.map(t => [t.task_id, t]));
@@ -155,32 +195,33 @@ function Center({ user, openFill, openRun, templates, intake, initial, reload }:
     }
     timer = window.setTimeout(sync, 8000);
     return () => { closed = true; clearTimeout(timer); };
-  }, [active, live.length > 0]);
-  useEffect(() => {
-    if (active && !live.length && selected) setActive(false);
-  }, [active, live.length, selected]);
+  }, [active, live.length > 0, path]);
+  if (selected && !chosen) return <Unavailable label="任务（或已移出筛选结果）" reset={() => setSelected("")} />;
   const pick = (next: string) => { setSelected(next); setMessage(""); };
-  const target = current && {
-    FILL: ["前往填表", () => openFill(current.task_id)],
-    PARSE: ["前往收件", intake],
-    TEMPLATE_IMPORT: ["查看模板", templates],
-    PARSER_EVAL: ["查看解析评测", () => openRun(current.task_id, false)],
-    LLM_EVAL: ["查看模型评测", () => openRun(current.task_id, true)],
+  const resource = current && taskDestination(current);
+  const target = resource && {
+    FILL: ["前往填表", () => openFill(resource)],
+    PARSE: ["前往收件", () => intake(resource)],
+    TEMPLATE_IMPORT: ["查看模板", () => templates(resource)],
+    PARSER_EVAL: ["查看解析评测", () => openRun(resource, false)],
+    LLM_EVAL: ["查看模型评测", () => openRun(resource, true)],
   } as const;
-  const destination = current && target?.[current.kind];
+  const destination = current && target && target[current.kind];
   const canCancel = current && (["FILL","PARSE"].includes(current.kind) ? user.roles.includes("OPERATOR") : user.roles.includes("ADMIN"));
   const index = current ? group.indexOf(current) : 0;
   const first = Math.floor(index / 4) * 4;
   return <>
     <header className="top">
       <div><h1>任务中心</h1><small>{live.length ? live.length + " 项正在流转" : "当前无进行中的任务"}</small></div>
-      <div className="row tools"><Button disabled={pending} onClick={reload}><RefreshCw />刷新</Button></div>
+      <div className="row tools">
+        <Button className="light" disabled={pending} onClick={edit}>{filtered ? "修改筛选" : "筛选任务"}</Button>
+        <Button disabled={pending} onClick={reload}><RefreshCw />刷新</Button></div>
     </header>
     <section className="dispatch">
       <div className="row spread wrap">
         <div className="segments">{[true, false].map(running =>
           <Button key={String(running)} disabled={pending} aria-pressed={running === active}
-            onClick={() => { setActive(running); pick(running ? live[0]?.task_id ?? "" : ""); }}>
+            onClick={() => { setActive(running); pick(tasks.find(t => pendingTask(t.status) === running)?.task_id ?? ""); }}>
             {running ? "进行中" : "已结束"}　{running ? live.length : tasks.length - live.length}
           </Button>)}</div>
         {group.length > 1 && <Stepper index={index} count={group.length} unit="项任务" onChange={i => pick(group[i]!.task_id)} />}
@@ -189,7 +230,8 @@ function Center({ user, openFill, openRun, templates, intake, initial, reload }:
         {current ? <motion.div key={id} {...rise} className="signal">
           <div className="row spread wrap">
             <div><small>任务 {tasks.length - tasks.indexOf(current)}　/　{current.cancel_requested && active ? "已申请取消" : statusText(current.status)}</small>
-              <h2>{kinds[current.kind]}</h2></div>
+              <h2>{kinds[current.kind]}</h2>
+              <small>{companies[current.company_id ?? ""]}　{new Date(current.created_at).toLocaleString("zh-CN")}</small></div>
             <div className="counter" role="status"><small>已处理单元</small>
               <motion.strong key={current.completed_units} {...rise}>{current.completed_units}</motion.strong> / {current.total_units}</div>
           </div>
@@ -202,6 +244,7 @@ function Center({ user, openFill, openRun, templates, intake, initial, reload }:
               {active && canCancel && !current.cancel_requested && <Button disabled={pending} onClick={() => void run(async () => {
                 observe(await write<Snapshot>("/tasks/" + current.task_id + "/cancel", { reason: "USER_REQUEST" }));
               })}><StopCircle />取消我的任务</Button>}
+              {!destination && <small role="alert">关联对象已失效或无法访问</small>}
               {destination && <Button className="primary" onClick={destination[1]}>{destination[0]}<ArrowRight /></Button>}
             </div>
           </div>

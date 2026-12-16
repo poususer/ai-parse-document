@@ -1,3 +1,4 @@
+import { objectQuery } from "./domain";
 import { ApiError, errorText } from "./api";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { motion, type HTMLMotionProps } from "motion/react";
@@ -48,7 +49,8 @@ export function Dialog({ title, close, children, wide = false }: {
   </motion.dialog>;
 }
 
-export function useRequest() {
+export function useRequest(names?: Record<string, string>) {
+  const [issues, setIssues] = useState<ApiError["issues"]>([]);
   const [conflict, setConflict] = useState(false);
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
@@ -56,17 +58,19 @@ export function useRequest() {
     if (pending) return;
     setPending(true);
     setConflict(false);
+    setIssues([]);
     setMessage("");
     try {
       await request();
     } catch (error) {
       setConflict(error instanceof ApiError && error.status === 412);
-      setMessage(errorText(error));
+      if (error instanceof ApiError) setIssues(error.issues);
+      setMessage(errorText(error, names));
     } finally {
       setPending(false);
     }
   }
-  return { conflict, pending, message, setMessage, run };
+  return { conflict, issues, pending, message, setMessage, run };
 }
 
 export function percent(value?: number | null) {
@@ -168,4 +172,21 @@ export function statusText(status: string) {
 export function safeText(value?: string | null) {
   if (value && /^\s*(?:\{\s*"|\[\s*[{"\d])/.test(value)) return "结构化内容";
   return value?.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, "（编号已隐藏）") ?? "";
+}
+
+// Only the mounted page may update its selection during animated route transitions.
+export function useSelection(view: string, values: Record<string, string | undefined>, ready = true) {
+  const query = objectQuery(values);
+  useEffect(() => {
+    if (ready && location.pathname === "/" + view) {
+      history.replaceState(null, "", "/" + view + (query ? "?" + query : ""));
+    }
+  }, [view, query, ready]);
+}
+
+export function Unavailable({ label, reset }: { label: string; reset: () => void }) {
+  return <div className="loading">
+    <p role="alert">所选{label}已失效或超出当前授权范围。</p>
+    <Button className="light" onClick={reset}>返回可用列表</Button>
+  </div>;
 }

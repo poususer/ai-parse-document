@@ -1,25 +1,27 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ArrowUpRight, ChevronDown, FilePlus2, Lock, Plus, ScanText, Sparkles } from "lucide-react";
-import { get, list, write } from "./api";
-import { pendingTask, type Task, type Template, type Version } from "./domain";
+import { get, list, write, type User } from "./api";
+import { batchOptions, reasonLabel, type Audit } from "./audit";
+import { sampleNeedsReview, selectedItem, pendingTask, type Task, type Template, type Version } from "./domain";
 import { templateName } from "./mapping";
 import type { Run } from "./Quality";
 import { Progress } from "./Tasks";
-import { Button, Choice, Dialog, FilePicker, Loading, TextBox, rise, safeText, spring, statusText, useData, useRequest } from "./ui";
+import { useSelection, Unavailable, Switch, Button, Choice, Dialog, FilePicker, Loading, TextBox, rise, safeText, spring, statusText, useData, useRequest } from "./ui";
 
 interface Dataset {
   frozen_at?: string; kind: string;
   dataset_id: string; dataset_key: string; version_no: number; sample_count: number; status: string;
 }
 interface Sample {
-  sample_ref: string; has_gold: boolean; split: string;
+  sample_id: string; sample_ref: string; has_gold: boolean; split: string; template_id?: string;
+  release_decision?: string; release_status: string; redacted_copy: boolean; sensitivity_level: string;
 }
 type OpenRun = (id: string, model: boolean) => void;
 const root = "/eval/datasets";
 type Mode = "样本" | "冻结" | "添加样本" | "解析基准" | "模型回归";
-export function Datasets({ open }: { open: OpenRun }) {
-  const [id, setId] = useState("");
+export function Datasets({ open, initial, user }: { open: OpenRun; initial: string; user: User }) {
+  const [id, setId] = useState(initial);
   const [dialog, setDialog] = useState<"新建" | "切换" | Mode>();
   const [name, setName] = useState("");
   const { pending, message, run, setMessage } = useRequest();
@@ -31,9 +33,12 @@ export function Datasets({ open }: { open: OpenRun }) {
     ]);
     return { sets, templates, llm, parser, deployed: state.active_versions };
   });
+  const selected = selectedItem(library.data?.sets ?? [], id, s => s.dataset_id);
+  useEffect(() => { if (!id && selected) setId(selected.dataset_id); }, [id, selected]);
+  useSelection("datasets", { dataset_id: id || selected?.dataset_id }, !!library.data);
   if (!library.data) return <Loading {...library} />;
   const { sets, templates, llm, parser, deployed } = library.data;
-  const selected = sets.find(s => s.dataset_id === id) ?? sets[0];
+  if (id && !selected) return <Unavailable label="数据集" reset={() => setId("")} />;
   const draft = selected?.status === "DRAFT";
   const kinds: Record<string, string> = { GOLDEN: "黄金集", TEST: "测试集", SHADOW: "影子集" };
   const close = () => { if (!pending) { setDialog(undefined); setMessage(""); } };
@@ -105,17 +110,23 @@ export function Datasets({ open }: { open: OpenRun }) {
           <small>第 {s.version_no} 版 · {s.sample_count} 份样本</small></div>{statusText(s.status)}</Button>)}
           {!sets.length && <p>暂无数据集</p>}</div>
       </Dialog> : selected && dialog && <DatasetDetail dataset={selected} mode={dialog}
-        {...{ templates, llm, deployed, refresh, close, started: open }} />}
+        {...{ user, templates, llm, deployed, refresh, close, started: open }} />}
     </AnimatePresence>
   </>;
 }
 
-function DatasetDetail({ dataset, templates, refresh, llm, deployed, started, mode, close }: {
-  dataset: Dataset; templates: Template[]; refresh: () => void; llm: Run[];
+function DatasetDetail({ user, dataset, templates, refresh, llm, deployed, started, mode, close }: {
+  user: User; dataset: Dataset; templates: Template[]; refresh: () => void; llm: Run[];
   deployed: Record<string, Version | null>; started: OpenRun; mode: Mode; close: () => void;
 }) {
   const path = root + "/" + dataset.dataset_id;
-  const samples = useData(path, async () => mode === "样本" ? list<Sample>(path + "/samples") : []);
+  const samples = useData(path, async () => mode === "样本" || mode === "冻结" ? list<Sample>(path + "/samples") : []);
+  const [replacement, setReplacement] = useState<Sample>();
+  const [removing, setRemoving] = useState<Sample>();
+  const [redacted, setRedacted] = useState<File>();
+  const [mark, setMark] = useState(false);
+  const [upload, setUpload] = useState(true);
+  const batches = useData(String(upload), async () => upload ? null : batchOptions(user, true));
   const [template, setTemplate] = useState(templates[0]?.template_id ?? "");
   const [name, setName] = useState("");
   const [batch, setBatch] = useState("");
@@ -146,32 +157,76 @@ function DatasetDetail({ dataset, templates, refresh, llm, deployed, started, mo
   };
   const add = async () => {
     const form = new FormData();
-    form.append("metadata", JSON.stringify({ sample_ref: name.trim(), batch_id: batch.trim(), template_id: template,
-      split: "HOLDOUT" }));
+    form.append("metadata", JSON.stringify({
+      sample_ref: name.trim(), template_id: template, split: replacement?.split ?? "HOLDOUT",
+      redacted_copy: upload || mark, ...(!upload && { batch_id: batch }),
+    }));
+    if (upload && redacted) form.append("redacted_file", redacted);
     if (gold) form.append("gold", gold);
     if (pdf) form.append("gold_pdf", pdf);
-    await write(path + "/samples", form);
+    if (replacement) await write(path + "/samples/" + replacement.sample_id, form, undefined, "PUT");
+    else await write(path + "/samples", form);
     refresh();
   };
-  return <Dialog title={mode} close={() => { if (!pending) close(); }}>
+  const blocked = samples.data?.filter(sampleNeedsReview) ?? [];
+  const listing = !replacement && (mode === "样本" || mode === "冻结");
+  const restricted = batches.data?.sensitive.has(batch);
+  const replace = (sample: Sample) => {
+    setReplacement(sample); setName(sample.sample_ref); setTemplate(sample.template_id ?? "");
+  };
+  return <Dialog title={replacement ? "替换样本" : mode} close={() => { if (!pending) close(); }}>
     <p>{safeText(dataset.dataset_key)} · 第 {dataset.version_no} 版 · {dataset.sample_count} 份样本</p>
-    {mode === "样本" ? !samples.data ? <Loading {...samples} /> : <div className="scroll">
-      {!samples.data.length && <p>暂无样本</p>}
-      {samples.data.map((s,i) => <div className="line" key={i}>
-        <div>{safeText(s.sample_ref)}<small>{s.split === "HOLDOUT" ? "留出集" : "其他分组"}</small></div>
-        {s.has_gold ? "已标注" : "未附真值"}</div>)}</div> : mode === "冻结" ?
-      <Button className="dark" disabled={pending || !dataset.sample_count} onClick={() => void run(async () => {
-        await write(path + "/freeze", { expected_sample_count: dataset.sample_count }); refresh();
-      })}>确认冻结 {dataset.sample_count} 份样本并锁定版本</Button> : <>
+    {listing ? !samples.data ? <Loading {...samples} /> : removing ? <>
+      <p>确认从草稿移除「{safeText(removing.sample_ref)}」？</p>
+      <Button disabled={pending} onClick={() => setRemoving(undefined)}>保留样本</Button>
+      <Button className="red" disabled={pending} onClick={() => void run(async () => {
+        await write(path + "/samples/" + removing.sample_id, {}, undefined, "DELETE"); refresh();
+      })}>确认移除</Button>
+    </> : <>
+      {!!blocked.length && <p className="warn">有 {blocked.length} 份副本待复核或已被驳回。替换副本后须重新复核。</p>}
+      <div className="scroll grid" inert={pending}>
+        {!samples.data.length && <p>暂无样本</p>}
+        {samples.data.map(s => <div className="notice" key={s.sample_id}>
+          <strong>{safeText(s.sample_ref)} · {s.has_gold ? "已标注" : "未附真值"}</strong>
+          <small>{s.split === "HOLDOUT" ? "留出集" : "其他分组"} · {!s.redacted_copy ? "原始样本" :
+            s.release_decision === "APPROVE" ? "副本已批准" : s.release_decision === "REJECT" ? "副本被驳回" : "副本待复核"}</small>
+          {s.release_decision === "REJECT" && <Rejection id={s.sample_id} />}
+          {draft && <div className="row wrap">
+            {!s.redacted_copy && s.sensitivity_level === "NON_SENSITIVE" &&
+              <Button onClick={() => void run(async () => {
+                await write(path + "/samples/" + s.sample_id, { redacted_copy: true }, undefined, "PATCH");
+                samples.reload();
+              })}>标记脱敏并送审</Button>}
+            <Button onClick={() => replace(s)}>替换样本</Button>
+            <Button className="bad" onClick={() => setRemoving(s)}>移除</Button>
+          </div>}
+        </div>)}
+      </div>
+      {mode === "冻结" && <Button className="dark" disabled={pending || !dataset.sample_count || !!blocked.length}
+        onClick={() => void run(async () => {
+          await write(path + "/freeze", { expected_sample_count: dataset.sample_count }); refresh();
+        })}>确认冻结 {dataset.sample_count} 份样本并锁定版本</Button>}
+    </> : <div className="grid" inert={pending}>
       {!regression && <Choice label="已发布模板" value={template} change={setTemplate}
         options={Object.fromEntries(templates.map(t => [t.template_id,templateName(t)]))} />}
       {draft ? <>
         <TextBox label="样本名称" value={name} change={setName} />
-        <TextBox label="授权封包编号" type="password" autoComplete="off" value={batch} change={setBatch} />
+        <div className="segments">
+          <Button aria-pressed={upload} onClick={() => setUpload(true)}>上传脱敏副本</Button>
+          <Button aria-pressed={!upload} onClick={() => setUpload(false)}>使用已封存批次</Button>
+        </div>
+        {upload ? <>
+          <p>请使用已独立脱敏并定级为非敏感的副本，提交后将转交复核员。</p>
+          <FilePicker label="选择脱敏副本" selection={redacted ? [redacted] : []} accept=".pdf,.txt,.png,.jpg,.jpeg,.docx,.xlsx" onPick={f => setRedacted(f[0])} />
+        </> : !batches.data ? <Loading {...batches} /> : <>
+          <Choice label="单份资料封包" value={batch} options={batches.data.options} change={id => { setBatch(id); setMark(false); }} />
+          {restricted ? <small>敏感原件须另行上传脱敏副本。</small> :
+            <Switch label="已独立脱敏，提交副本复核" checked={mark} onChange={setMark} />}
+        </>}
         <FilePicker label="选择真值标注" accept=".json" onPick={f => setGold(f[0])} />
         <FilePicker label="选择人工标准 PDF" accept=".pdf" onPick={f => setPdf(f[0])} />
-        <Button className="primary" disabled={pending || !template || !name.trim() || !batch.trim() || !(gold || pdf)}
-          onClick={() => void run(add)}>加入留出集</Button>
+        <Button className="primary" disabled={pending || !template || !name.trim() || (upload ? !redacted : !batches.data?.options[batch]) || !(gold || pdf)}
+          onClick={() => void run(add)}>{replacement ? "确认替换样本" : "加入留出集"}</Button>
       </> : <>
         <TextBox label={regression ? "解析版本" : "解析版本（多个用英文逗号分隔）"} value={parser} change={setParser} />
         <TextBox label="提取模型" value={model} change={setModel} />
@@ -187,7 +242,14 @@ function DatasetDetail({ dataset, templates, refresh, llm, deployed, started, mo
         <Button className="primary" disabled={pending || !model.trim() || !prompt.trim() || !parser.trim() ||
           !revision.trim() || !date || (regression ? !policy.trim() : !template)} onClick={() => void run(start)}>发起{mode}</Button>
       </>}
-    </>}
+    </div>}
     {message && <p role="alert">{message}</p>}
   </Dialog>;
+}
+
+function Rejection({ id }: { id: string }) {
+  const history = useData(id, () => list<Audit>("/audit-logs?resource_id=" + id + "&decision=DENY"));
+  if (!history.data) return <Loading {...history} />;
+  const review = history.data.find(e => e.action === "FEEDBACK_REVIEWED" || e.action === "EVAL_SAMPLE_RELEASE_REVIEW");
+  return <p className="bad">驳回原因 · {reasonLabel(review?.reason_code ?? null)}</p>;
 }
