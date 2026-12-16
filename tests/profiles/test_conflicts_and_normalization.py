@@ -369,3 +369,99 @@ def test_level_1_to_4_conflict_fallback_without_model_and_model_gateway_arbitrat
     assert name_gw.conflicts[0].decision == ConflictDecision.MODEL
     assert name_gw.alert_level == AlertLevel.YELLOW
     assert len(name_gw.conflicts[0].candidates) == 3
+
+
+def test_uncoloned_cp575_and_articles_table_extraction(
+    synthetic_rule_snapshot: RuleSnapshot,
+) -> None:
+    """Verify IRS CP575G and table-formatted Articles extract without colons or pipe leaks."""
+    from apd.contracts import ElementKind, IRElement
+
+    cp_text = (
+        "IRS Notice CP575G\n"
+        "SYNTHETIC HARBOR LLC\n"
+        "PAT MORGAN SOLE MBR\n"
+        "100 HARBOR BLVD\n"
+        "SAN DIEGO, CA 92101\n"
+        "Employer ID Number 98-7654321\n"
+    )
+    ref_cp, ir_cp = _make_ir(
+        doc_id="doc-cp575",
+        category=DocumentCategory.IRS_CP575_EIN,
+        text=cp_text,
+    )
+
+    art_md = (
+        "| Limited Liability Company Name\n"
+        "Limited Liability Company Name Synthetic Harbor LLC |\n"
+        "| Agent Name PAT MORGAN |\n"
+        "| Date Filed: 9/9/2026 |"
+    )
+    art_sha = hashlib.sha256(art_md.encode()).hexdigest()
+    art_ir = ParseIR(
+        doc_id="doc-art-tbl",
+        sha256=art_sha,
+        media_type="application/pdf",
+        parser_version="local-cpu@1",
+        route=ParseRoute.LOCAL,
+        page_count=1,
+        duration_ms=1,
+        classifications=[
+            DocumentClassification(
+                doc_id="doc-art-tbl",
+                category=DocumentCategory.ARTICLES_OF_ORG,
+                pages=[1],
+                confidence=0.95,
+            )
+        ],
+        pages=[
+            IRPage(
+                page=1,
+                page_kind=PageKind.LOGICAL,
+                width=612.0,
+                height=792.0,
+                source_ref="obj-art-tbl-p1",
+                markdown=art_md,
+                elements=[
+                    IRElement(
+                        element_id="p1-t1",
+                        kind=ElementKind.TABLE,
+                        order=1,
+                        text=art_md,
+                        confidence=0.98,
+                    )
+                ],
+                tables=[],
+                duration_ms=1,
+            )
+        ],
+    )
+    ref_art = IRRef(
+        doc_id="doc-art-tbl",
+        parse_task_id="parse-doc-art-tbl",
+        artifact_id="art-doc-art-tbl",
+        ir_object_id="ir-doc-art-tbl",
+        ir_hash=art_sha,
+        parser_version="local-cpu@1",
+        route=ParseRoute.LOCAL,
+        sensitivity_level=SensitivityLevel.SENSITIVE,
+    )
+
+    store = InMemoryIRStore()
+    store.register(ref_cp, ir_cp)
+    store.register(ref_art, art_ir)
+    prof = DefaultProfileService(ir_loader=store).materialize(
+        ProfileRequest(
+            batch_id="batch-uncoloned",
+            ir_refs=[ref_cp, ref_art],
+            rules=synthetic_rule_snapshot,
+            as_of_date=date(2026, 12, 16),
+        )
+    )
+    by_path = {f.field_path: f.normalized_value for f in prof.fields}
+    assert by_path["company.ein"] == "98-7654321"
+    assert by_path["address.physical.street"] == "100 HARBOR BLVD"
+    assert by_path["address.physical.city"] == "SAN DIEGO"
+    assert by_path["address.registered.agent"] == "PAT MORGAN"
+    assert by_path["company.formation_date"] == "2026-09-09"
+    assert "|" not in str(by_path["company.legal_name"])

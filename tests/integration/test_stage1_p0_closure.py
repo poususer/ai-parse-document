@@ -724,3 +724,94 @@ def test_p0_05_role_grant_rejects_company_scoped_admin_at_contract_layer() -> No
     """Verify RoleGrant contract refuses non-null company_id when role=ADMIN."""
     with pytest.raises(ValueError, match="ADMIN"):
         RoleGrant(grant_id="g-bad", role=RoleCode.ADMIN, company_id="comp-1")
+
+
+def test_concurrent_preview_audit_and_profile_correction_no_deadlock(
+    integration_harness: IntegrationHarness,
+) -> None:
+    """Preview audit append and company correction must not deadlock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    h = integration_harness
+    suffix = uuid.uuid4().hex[:8]
+    op_hdr = _auth_hdr(h, "user@local.dev")
+    admin_hdr = _auth_hdr(h, "admin@local.dev")
+
+    comp_resp = h.client.post(
+        "/api/v1/companies",
+        headers={**op_hdr, "Idempotency-Key": str(uuid.uuid4())},
+        json={"external_ref": f"deadlock-{suffix}", "display_name": f"Deadlock Free {suffix} LLC"},
+    )
+    assert comp_resp.status_code == 201, comp_resp.text
+    company_id = comp_resp.json()["data"]["company_id"]
+
+    src_pdf = make_text_pdf_bytes(
+        [f"Legal Name: DEADLOCK FREE {suffix} LLC\nState: CA\nAgent: PAT JONES\n"]
+    )
+    batch_id, docs_meta = h.upload_and_seal_batch(
+        op_hdr,
+        docs=[("source.pdf", "application/pdf", src_pdf)],
+        sensitivity=SensitivityLevel.SENSITIVE,
+        company_id=company_id,
+    )
+    doc_id = docs_meta[0]["doc_id"]
+    h.drain_online_tasks()
+
+    tpl_pdf = make_fillable_template_pdf([("f_legal_name", "Legal Name", True)])
+    template_id, _ = h.create_and_publish_template(
+        admin_hdr,
+        template_key=f"deadlock-tpl-{suffix}",
+        pdf_bytes=tpl_pdf,
+        field_mappings={
+            "f_legal_name": {
+                "field_paths": ["company.legal_name"],
+                "transform_id": "identity",
+                "mapping_status": "APPROVED",
+                "required": True,
+            },
+        },
+    )
+    fill_resp = h.client.post(
+        "/api/v1/fill-tasks",
+        headers={**op_hdr, "Idempotency-Key": str(uuid.uuid4())},
+        json={
+            "batch_id": batch_id,
+            "company_id": company_id,
+            "template_id": template_id,
+            "as_of_date": "2026-12-16",
+        },
+    )
+    assert fill_resp.status_code == 202, fill_resp.text
+    h.drain_online_tasks()
+
+    prof_resp = h.client.get(f"/api/v1/companies/{company_id}/profile", headers=op_hdr)
+    assert prof_resp.status_code == 200, prof_resp.text
+    prof_ver_id = prof_resp.json()["data"]["profile_version_id"]
+    etag = prof_resp.headers["ETag"]
+
+    def _preview_call() -> int:
+        r = h.client.get(f"/api/v1/documents/{doc_id}/preview/pages/1", headers=op_hdr)
+        return r.status_code
+
+    def _correct_call() -> int:
+        r = h.client.post(
+            f"/api/v1/companies/{company_id}/corrections",
+            headers={**op_hdr, "Idempotency-Key": str(uuid.uuid4()), "If-Match": etag},
+            json={
+                "base_profile_version_id": prof_ver_id,
+                "standard_path": "address.registered.agent",
+                "new_value": "PAT JONES",
+                "reason": "CONCURRENT_REGRESSION_CHECK",
+                "evidence": [{"doc_id": doc_id, "page": 1, "evidence_snippet": "PAT JONES"}],
+            },
+        )
+        return r.status_code
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_prev = [pool.submit(_preview_call) for _ in range(3)]
+        f_corr = pool.submit(_correct_call)
+        prev_codes = [f.result() for f in f_prev]
+        corr_code = f_corr.result()
+
+    assert all(code == 200 for code in prev_codes), prev_codes
+    assert corr_code == 201, corr_code

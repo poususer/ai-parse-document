@@ -11,6 +11,7 @@ from apd.contracts import (
     VISUAL_EVIDENCE_CATEGORIES,
     AuthorityLevel,
     DocumentCategory,
+    ElementKind,
     EvidenceRef,
     IRPage,
     IRRef,
@@ -134,6 +135,23 @@ def _page_recognition_quality(page: IRPage, element_confidence: float | None) ->
     return 0.5
 
 
+def _iter_element_lines(text: str, *, is_table: bool) -> list[str]:
+    """Split an IR element into clean text lines, stripping markdown table pipes."""
+    if not is_table:
+        return text.splitlines()
+    out: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if "|" in stripped:
+            for cell in stripped.strip("|").split("|"):
+                cell_text = cell.strip()
+                if cell_text and not set(cell_text) <= {"-", ":"}:
+                    out.append(cell_text)
+        elif stripped:
+            out.append(stripped)
+    return out
+
+
 def _collect_line_sources(ir: ParseIR, failed_set: set[int]) -> list[_LineSource]:
     lines: list[_LineSource] = []
     for page in ir.pages:
@@ -142,7 +160,9 @@ def _collect_line_sources(ir: ParseIR, failed_set: set[int]) -> list[_LineSource
         if page.elements:
             for elem in sorted(page.elements, key=lambda e: e.order):
                 q = _page_recognition_quality(page, elem.confidence)
-                for raw_line in elem.text.splitlines():
+                for raw_line in _iter_element_lines(
+                    elem.text, is_table=elem.kind == ElementKind.TABLE
+                ):
                     cleaned = strip_credential_tail(raw_line)
                     if cleaned:
                         lines.append(
@@ -880,6 +900,8 @@ def _extract_document_candidates(
                     "incorporation date",
                     "date organized",
                     "filing date",
+                    "date filed",
+                    "file date",
                     "成立日期",
                 )
             ):
@@ -1352,27 +1374,357 @@ def _extract_document_candidates(
                             authority=authority,
                         )
                     )
-            elif cat == DocumentCategory.IRS_CP575_EIN and "EIN" in src.text.upper():
-                ein_m = _EIN_INLINE_RE.search(src.text)
-                if ein_m:
-                    ein_norm = normalize_ein(ein_m.group(1))
-                    if ein_norm.valid and ein_norm.normalized_value:
+            elif cat == DocumentCategory.IRS_CP575_EIN:
+                upper_text = src.text.upper()
+                if any(k in upper_text for k in ("EIN", "EMPLOYER ID", "EMPLOYER IDENTIFICATION")):
+                    ein_m = _EIN_INLINE_RE.search(src.text)
+                    if ein_m:
+                        ein_norm = normalize_ein(ein_m.group(1))
+                        if ein_norm.valid and ein_norm.normalized_value:
+                            result.candidates.append(
+                                ExtractedCandidate(
+                                    field_path="company.ein",
+                                    raw_value=ein_m.group(1),
+                                    normalized_value=ein_norm.normalized_value,
+                                    authority_level=authority,
+                                    doc_category=cat,
+                                    doc_id=ir.doc_id,
+                                    doc_sha256=ir.sha256,
+                                    page=src.page.page,
+                                    evidence=_build_evidence(ir_ref, src, src.text),
+                                    recognition_quality=src.recognition_quality,
+                                    soft_validation_passed=True,
+                                    normalization_trace=ein_norm.trace,
+                                )
+                            )
+                elif (
+                    _CITY_STATE_ZIP_SEARCH_RE.search(src.text)
+                    and "PHILADELPHIA" not in upper_text
+                ):
+                    idx = lines.index(src)
+                    combined_addr = src.text
+                    street_idx = idx - 1
+                    if (
+                        street_idx >= 0
+                        and lines[street_idx].page.page == src.page.page
+                        and re.match(r"^\d+\s+\S+", lines[street_idx].text)
+                    ):
+                        combined_addr = f"{lines[street_idx].text}, {src.text}"
+                    result.candidates.extend(
+                        _emit_address_candidates(
+                            prefix="address.physical",
+                            raw_addr=combined_addr,
+                            src=src,
+                            ir=ir,
+                            ir_ref=ir_ref,
+                            category=cat,
+                            authority=authority,
+                        )
+                    )
+                    # Scan up to 4 preceding lines in the same recipient address block
+                    for back in range(max(0, idx - 4), idx):
+                        prev_src = lines[back]
+                        if prev_src.page.page != src.page.page:
+                            continue
+                        prev_txt = prev_src.text.strip()
+                        if prev_txt.startswith("%"):
+                            continue
+                        if prev_txt.upper().endswith(" SOLE MBR"):
+                            person_raw = prev_txt[: -len(" SOLE MBR")].strip()
+                            pn = normalize_person_name(person_raw)
+                            if pn.valid and pn.normalized_value:
+                                pid = linker.resolve_person_id(pn.normalized_value)
+                                prev_ev = _build_evidence(ir_ref, prev_src, prev_txt)
+                                result.candidates.append(
+                                    ExtractedCandidate(
+                                        field_path=f"people.{pid}.name",
+                                        raw_value=person_raw,
+                                        normalized_value=pn.normalized_value,
+                                        authority_level=authority,
+                                        doc_category=cat,
+                                        doc_id=ir.doc_id,
+                                        doc_sha256=ir.sha256,
+                                        page=prev_src.page.page,
+                                        evidence=prev_ev,
+                                        recognition_quality=prev_src.recognition_quality,
+                                        soft_validation_passed=True,
+                                        normalization_trace=pn.trace,
+                                        person_id=pid,
+                                        person_name_hint=pn.normalized_value,
+                                    )
+                                )
+                                result.candidates.append(
+                                    ExtractedCandidate(
+                                        field_path=f"people.{pid}.role",
+                                        raw_value="SOLE MBR",
+                                        normalized_value="SOLE_MEMBER",
+                                        authority_level=authority,
+                                        doc_category=cat,
+                                        doc_id=ir.doc_id,
+                                        doc_sha256=ir.sha256,
+                                        page=prev_src.page.page,
+                                        evidence=prev_ev,
+                                        recognition_quality=prev_src.recognition_quality,
+                                        soft_validation_passed=True,
+                                        normalization_trace=("cp575_sole_mbr",),
+                                        person_id=pid,
+                                        person_name_hint=pn.normalized_value,
+                                    )
+                                )
+                        elif re.search(
+                            r"\b(?:LLC|L\.L\.C\.|INC\.?|CORP\.?|CORPORATION|LTD\.?|LP|LLP)\b",
+                            prev_txt,
+                            re.I,
+                        ):
+                            ln = normalize_legal_name(prev_txt)
+                            if ln.valid and ln.normalized_value:
+                                result.candidates.append(
+                                    ExtractedCandidate(
+                                        field_path="company.legal_name",
+                                        raw_value=prev_txt,
+                                        normalized_value=ln.normalized_value,
+                                        authority_level=authority,
+                                        doc_category=cat,
+                                        doc_id=ir.doc_id,
+                                        doc_sha256=ir.sha256,
+                                        page=prev_src.page.page,
+                                        evidence=_build_evidence(ir_ref, prev_src, prev_txt),
+                                        recognition_quality=prev_src.recognition_quality,
+                                        soft_validation_passed=True,
+                                        normalization_trace=ln.trace,
+                                    )
+                                )
+            elif cat in {
+                DocumentCategory.ARTICLES_OF_ORG,
+                DocumentCategory.SOS_FILING_APPROVAL,
+            }:
+                idx = lines.index(src)
+                txt = src.text.strip()
+                ev = _build_evidence(ir_ref, src, txt)
+                # Jurisdiction/entity banners ("Limited Liability Company - CA", etc.)
+                m_banner = re.match(
+                    r"^(?:Limited\s+Liability\s+Company\s*-\s*([A-Z]{2})|([A-Z]{2})\s+LIMITED\s+LIABILITY\s+COMPANY)$",
+                    txt,
+                    re.I,
+                )
+                if m_banner:
+                    st_raw = m_banner.group(1) or m_banner.group(2)
+                    st = normalize_state(st_raw)
+                    result.candidates.append(
+                        ExtractedCandidate(
+                            field_path="company.entity_type",
+                            raw_value=txt,
+                            normalized_value="LLC",
+                            authority_level=authority,
+                            doc_category=cat,
+                            doc_id=ir.doc_id,
+                            doc_sha256=ir.sha256,
+                            page=src.page.page,
+                            evidence=ev,
+                            recognition_quality=src.recognition_quality,
+                            soft_validation_passed=True,
+                            normalization_trace=("corporate_banner_llc",),
+                        )
+                    )
+                    if st.valid and st.normalized_value:
+                        for fp, nv, tr in (
+                            ("company.registration_state", st.normalized_value, st.trace),
+                            (
+                                "company.registration_country",
+                                "US",
+                                ("us_state_implies_us_country",),
+                            ),
+                        ):
+                            result.candidates.append(
+                                ExtractedCandidate(
+                                    field_path=fp,
+                                    raw_value=txt,
+                                    normalized_value=nv,
+                                    authority_level=authority,
+                                    doc_category=cat,
+                                    doc_id=ir.doc_id,
+                                    doc_sha256=ir.sha256,
+                                    page=src.page.page,
+                                    evidence=ev,
+                                    recognition_quality=src.recognition_quality,
+                                    soft_validation_passed=True,
+                                    normalization_trace=tr,
+                                )
+                            )
+                    continue
+
+                # Uncoloned inline label-value lines in corporate forms
+                m_name = re.match(
+                    r"^(?:Limited\s+Liability\s+Company\s+Name|Entity\s+Name)\s+(.+)$",
+                    txt,
+                    re.I,
+                )
+                if (
+                    m_name
+                    and m_name.group(1).strip().lower() not in {"limited liability company name"}
+                    and not re.match(
+                        r"^(?:or|and|in|on|of|the|as)\b",
+                        m_name.group(1).strip(),
+                        re.I,
+                    )
+                    and not m_name.group(1).strip().endswith(".")
+                ):
+                    val = m_name.group(1).strip()
+                    ln = normalize_legal_name(val)
+                    if ln.valid and ln.normalized_value:
                         result.candidates.append(
                             ExtractedCandidate(
-                                field_path="company.ein",
-                                raw_value=ein_m.group(1),
-                                normalized_value=ein_norm.normalized_value,
+                                field_path="company.legal_name",
+                                raw_value=val,
+                                normalized_value=ln.normalized_value,
                                 authority_level=authority,
                                 doc_category=cat,
                                 doc_id=ir.doc_id,
                                 doc_sha256=ir.sha256,
                                 page=src.page.page,
-                                evidence=_build_evidence(ir_ref, src, src.text),
+                                evidence=ev,
                                 recognition_quality=src.recognition_quality,
                                 soft_validation_passed=True,
-                                normalization_trace=ein_norm.trace,
+                                normalization_trace=ln.trace,
                             )
                         )
+                    continue
+
+                m_agent = re.match(r"^Agent\s+Name\s+(.+)$", txt, re.I)
+                if m_agent:
+                    val = normalize_whitespace(m_agent.group(1))
+                    if val:
+                        result.candidates.append(
+                            ExtractedCandidate(
+                                field_path="address.registered.agent",
+                                raw_value=val,
+                                normalized_value=val,
+                                authority_level=authority,
+                                doc_category=cat,
+                                doc_id=ir.doc_id,
+                                doc_sha256=ir.sha256,
+                                page=src.page.page,
+                                evidence=ev,
+                                recognition_quality=src.recognition_quality,
+                                soft_validation_passed=True,
+                                normalization_trace=("agent_name_inline",),
+                            )
+                        )
+                    continue
+
+                m_addr = re.match(
+                    r"^(Principal\s+Address|Mailing\s+Address|Agent\s+Address)\s+(.+)$",
+                    txt,
+                    re.I,
+                )
+                if m_addr:
+                    kind_lbl = m_addr.group(1).lower()
+                    street_part = m_addr.group(2).strip()
+                    combined_addr = street_part
+                    if idx + 1 < len(lines) and lines[idx + 1].page.page == src.page.page:
+                        nxt = lines[idx + 1].text.strip()
+                        if _CITY_STATE_ZIP_SEARCH_RE.search(nxt):
+                            combined_addr = f"{street_part}, {nxt}"
+                    prefix = (
+                        "address.registered"
+                        if "agent" in kind_lbl
+                        else "address.mailing"
+                        if "mailing" in kind_lbl
+                        else "address.physical"
+                    )
+                    result.candidates.extend(
+                        _emit_address_candidates(
+                            prefix=prefix,
+                            raw_addr=combined_addr,
+                            src=src,
+                            ir=ir,
+                            ir_ref=ir_ref,
+                            category=cat,
+                            authority=authority,
+                        )
+                    )
+                    if prefix == "address.mailing":
+                        result.candidates.append(
+                            ExtractedCandidate(
+                                field_path="address.mailing.full",
+                                raw_value=combined_addr,
+                                normalized_value=normalize_whitespace(combined_addr),
+                                authority_level=authority,
+                                doc_category=cat,
+                                doc_id=ir.doc_id,
+                                doc_sha256=ir.sha256,
+                                page=src.page.page,
+                                evidence=ev,
+                                recognition_quality=src.recognition_quality,
+                                soft_validation_passed=True,
+                                normalization_trace=("address_mailing_full",),
+                            )
+                        )
+                    continue
+
+                # Stacked colon-ended labels (e.g. bizfile approval) -> match value lines
+                if cat == DocumentCategory.SOS_FILING_APPROVAL:
+                    if re.fullmatch(r"\d{2}/\d{2}/\d{4}", txt) and any(
+                        "file date:" in lines[b].text.lower()
+                        for b in range(max(0, idx - 8), idx)
+                    ):
+                        result.candidates.extend(
+                            _extract_date_candidates_for_field(
+                                field_path="company.formation_date",
+                                raw_date=txt,
+                                src=src,
+                                ir=ir,
+                                ir_ref=ir_ref,
+                                category=cat,
+                                authority=authority,
+                            )
+                        )
+                    elif re.fullmatch(r"[A-Z]?\d{8,14}", txt) and any(
+                        "entity no.:" in lines[b].text.lower()
+                        for b in range(max(0, idx - 6), idx)
+                    ):
+                        result.candidates.append(
+                            ExtractedCandidate(
+                                field_path="company.registration_number",
+                                raw_value=txt,
+                                normalized_value=txt.upper(),
+                                authority_level=authority,
+                                doc_category=cat,
+                                doc_id=ir.doc_id,
+                                doc_sha256=ir.sha256,
+                                page=src.page.page,
+                                evidence=ev,
+                                recognition_quality=src.recognition_quality,
+                                soft_validation_passed=True,
+                                normalization_trace=("sos_entity_no_stacked",),
+                            )
+                        )
+                    elif re.search(
+                        r"\b(?:LLC|L\.L\.C\.|INC\.?|CORP\.?|CORPORATION|LTD\.?|LP|LLP)\b",
+                        txt,
+                        re.I,
+                    ) and any(
+                        "entity name:" in lines[b].text.lower()
+                        for b in range(max(0, idx - 6), idx)
+                    ):
+                        ln = normalize_legal_name(txt)
+                        if ln.valid and ln.normalized_value:
+                            result.candidates.append(
+                                ExtractedCandidate(
+                                    field_path="company.legal_name",
+                                    raw_value=txt,
+                                    normalized_value=ln.normalized_value,
+                                    authority_level=authority,
+                                    doc_category=cat,
+                                    doc_id=ir.doc_id,
+                                    doc_sha256=ir.sha256,
+                                    page=src.page.page,
+                                    evidence=ev,
+                                    recognition_quality=src.recognition_quality,
+                                    soft_validation_passed=True,
+                                    normalization_trace=ln.trace,
+                                )
+                            )
 
 
 def extract_batch_candidates(

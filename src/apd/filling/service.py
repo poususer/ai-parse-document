@@ -2569,7 +2569,7 @@ class FillingService:
             company_row = session.execute(
                 sa.select(CompanyModel)
                 .where(CompanyModel.id == company_uuid)
-                .with_for_update()
+                .with_for_update(key_share=True)
             ).scalar_one()
             if company_row.revision != expected_rev:
                 raise ApdContractError(

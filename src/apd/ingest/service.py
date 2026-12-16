@@ -1157,7 +1157,7 @@ class IngestService:
                     sa.select(CompanyModel)
                     .where(CompanyModel.id.in_(lock_uuids))
                     .order_by(CompanyModel.id.asc())
-                    .with_for_update()
+                    .with_for_update(key_share=True)
                 )
                 .scalars()
                 .all()

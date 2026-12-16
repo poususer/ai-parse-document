@@ -207,7 +207,7 @@ function Grants({ user, tab, close, saved }: {
   const root = "/users/" + person + "/roles";
   return <Dialog title={creating ? "授予角色" : "管理授权"} close={() => { if (!pending) close(); }}>
     {!data.data ? <Loading {...data} /> : <div className="grid" inert={pending}>
-      <Choice label="目标用户" value={person}
+      <Choice label="目标用户" searchable value={person}
         options={Object.fromEntries(people.map(p => [p.user_id, data.data!.users[p.user_id]!]))}
         change={id => { setPerson(id); edit(undefined); revoke(undefined); setReason(""); setMessage(""); }} />
       {person && <>

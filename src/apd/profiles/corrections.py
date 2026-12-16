@@ -562,7 +562,7 @@ class ProfileCorrectionService:
             company_row = session.execute(
                 sa.select(CompanyModel)
                 .where(CompanyModel.id == company_uuid)
-                .with_for_update()
+                .with_for_update(key_share=True)
             ).scalar_one_or_none()
             if company_row is None:
                 return

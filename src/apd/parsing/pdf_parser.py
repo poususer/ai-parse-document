@@ -206,6 +206,11 @@ def _extract_tables_from_plumber(
                 )
             )
 
+        # Skip decorative form-border boxes whose extracted cells contain no text,
+        # otherwise their bounding boxes suppress real text blocks inside the form.
+        if not any(c.text.strip() for c in cells):
+            continue
+
         counter += 1
         table_id = f"t{counter}"
         continued_from: str | None = None

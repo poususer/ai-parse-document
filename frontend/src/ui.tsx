@@ -125,8 +125,8 @@ export function TextBox({ label, value, change, ...props }: {
   return <label>{label}<input className="entry" value={value} onChange={event => change(event.target.value)} {...props} /></label>;
 }
 
-export function Choice({ label, value, options, change }: {
-  label: string; value: string; options: Record<string, string>; change: (value: string) => void;
+export function Choice({ label, value, options, change, searchable = false }: {
+  label: string; value: string; options: Record<string, string>; change: (value: string) => void; searchable?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -135,7 +135,7 @@ export function Choice({ label, value, options, change }: {
       <small>{label}</small><div>{options[value] ?? "请选择"}</div><ChevronRight />
     </Button>
     {open && <motion.div {...rise} className="options">
-      {Object.keys(options).length > 8 && <TextBox label="搜索" value={query} change={setQuery} />}
+      {(searchable || Object.keys(options).length > 8) && <TextBox label="搜索" value={query} change={setQuery} />}
       {Object.entries(options).filter(([, name]) => name.toLowerCase().includes(query.toLowerCase())).map(([id,name]) =>
         <Button key={id} className="line" aria-pressed={id === value}
           onClick={() => { change(id); setOpen(false); }}>{name}</Button>)}

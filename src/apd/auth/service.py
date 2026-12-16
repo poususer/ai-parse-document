@@ -388,7 +388,9 @@ class AuthService:
         user_uuid = _parse_uuid(claims.user_id, field_name="sub")
         with session_scope(self._container.session_factory) as session:
             user_row = session.execute(
-                sa.select(UserModel).where(UserModel.id == user_uuid).with_for_update()
+                sa.select(UserModel)
+                .where(UserModel.id == user_uuid)
+                .with_for_update(key_share=True)
             ).scalar_one_or_none()
             if user_row is None or user_row.auth_version != claims.auth_version:
                 raise ApdContractError(ErrorCode.AUTH_REQUIRED, "Session already invalidated")
@@ -613,7 +615,9 @@ class AuthService:
                 raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Role grant not found")
 
             target_user = session.execute(
-                sa.select(UserModel).where(UserModel.id == target_user_uuid).with_for_update()
+                sa.select(UserModel)
+                .where(UserModel.id == target_user_uuid)
+                .with_for_update(key_share=True)
             ).scalar_one()
 
             grant_row.expires_at = now_utc
@@ -901,7 +905,9 @@ class AuthService:
                 grant_row.expires_at = new_expires_at
 
             target_user = session.execute(
-                sa.select(UserModel).where(UserModel.id == target_user_uuid).with_for_update()
+                sa.select(UserModel)
+                .where(UserModel.id == target_user_uuid)
+                .with_for_update(key_share=True)
             ).scalar_one()
             target_user.auth_version += 1
             session.flush()

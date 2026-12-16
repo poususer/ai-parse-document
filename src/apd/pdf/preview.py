@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import textwrap
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -33,6 +34,7 @@ SUPPORTED_PREVIEW_FORMATS: tuple[str, ...] = ("png", "jpeg")
 
 _DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_PDFIUM_LOCK = threading.Lock()
 _IMAGE_MEDIA_TYPES: frozenset[str] = frozenset({"image/png", "image/jpeg", "image/jpg"})
 _TEXT_OR_OFFICE_MEDIA_TYPES: frozenset[str] = frozenset(
     {"text/plain", _DOCX_MEDIA_TYPE, _XLSX_MEDIA_TYPE}
@@ -347,48 +349,49 @@ def inspect_preview_metadata(
     """Inspect preview support, render mode, page count, and default pixel sizes."""
     norm_mt = media_type.strip().lower()
     if norm_mt == "application/pdf":
-        pdf: Any = None
-        try:
-            pdf = pdfium.PdfDocument(raw_bytes)
-            count = len(pdf)
-            if count < 1:
+        with _PDFIUM_LOCK:
+            pdf: Any = None
+            try:
+                pdf = pdfium.PdfDocument(raw_bytes)
+                count = len(pdf)
+                if count < 1:
+                    raise _doc_error(
+                        ErrorCode.PDF_VERIFY_FAILED,
+                        resource_id,
+                        "PDF document contains zero pages",
+                    )
+                pages_meta: list[PreviewPageMeta] = []
+                scale = default_dpi / 72.0
+                for idx in range(count):
+                    pdf_page = pdf[idx]
+                    try:
+                        w_pt, h_pt = pdf_page.get_size()
+                    finally:
+                        pdf_page.close()
+                    pages_meta.append(
+                        PreviewPageMeta(
+                            page=idx + 1,
+                            width=max(1, int(round(float(w_pt) * scale))),
+                            height=max(1, int(round(float(h_pt) * scale))),
+                        )
+                    )
+                return PreviewInspectionResult(
+                    preview_supported=True,
+                    render_mode="PDF_RASTER",
+                    page_count=count,
+                    pages=pages_meta,
+                )
+            except ApdContractError:
+                raise
+            except Exception as exc:
                 raise _doc_error(
                     ErrorCode.PDF_VERIFY_FAILED,
                     resource_id,
-                    "PDF document contains zero pages",
-                )
-            pages_meta: list[PreviewPageMeta] = []
-            scale = default_dpi / 72.0
-            for idx in range(count):
-                pdf_page = pdf[idx]
-                try:
-                    w_pt, h_pt = pdf_page.get_size()
-                finally:
-                    pdf_page.close()
-                pages_meta.append(
-                    PreviewPageMeta(
-                        page=idx + 1,
-                        width=max(1, int(round(float(w_pt) * scale))),
-                        height=max(1, int(round(float(h_pt) * scale))),
-                    )
-                )
-            return PreviewInspectionResult(
-                preview_supported=True,
-                render_mode="PDF_RASTER",
-                page_count=count,
-                pages=pages_meta,
-            )
-        except ApdContractError:
-            raise
-        except Exception as exc:
-            raise _doc_error(
-                ErrorCode.PDF_VERIFY_FAILED,
-                resource_id,
-                f"Failed to inspect PDF for preview: {type(exc).__name__}",
-            ) from exc
-        finally:
-            if pdf is not None:
-                pdf.close()
+                    f"Failed to inspect PDF for preview: {type(exc).__name__}",
+                ) from exc
+            finally:
+                if pdf is not None:
+                    pdf.close()
 
     if norm_mt in _IMAGE_MEDIA_TYPES:
         try:
@@ -464,44 +467,45 @@ def render_preview_page(
 
     if norm_mt == "application/pdf":
         render_mode = "PDF_RASTER"
-        pdf: Any = None
-        pdf_page: Any = None
-        bitmap: Any = None
-        try:
-            pdf = pdfium.PdfDocument(raw_bytes)
-            page_count = len(pdf)
-            if page_count < 1:
+        with _PDFIUM_LOCK:
+            pdf: Any = None
+            pdf_page: Any = None
+            bitmap: Any = None
+            try:
+                pdf = pdfium.PdfDocument(raw_bytes)
+                page_count = len(pdf)
+                if page_count < 1:
+                    raise _doc_error(
+                        ErrorCode.PDF_VERIFY_FAILED,
+                        resource_id,
+                        "PDF document contains zero pages",
+                    )
+                if page > page_count:
+                    raise _doc_error(
+                        ErrorCode.RESOURCE_NOT_FOUND,
+                        resource_id,
+                        f"Preview page {page} out of range (1..{page_count})",
+                        page=page,
+                    )
+                pdf_page = pdf[page - 1]
+                bitmap = pdf_page.render(scale=eff_dpi / 72.0)
+                base_image = bitmap.to_pil().copy()
+            except ApdContractError:
+                raise
+            except Exception as exc:
                 raise _doc_error(
                     ErrorCode.PDF_VERIFY_FAILED,
                     resource_id,
-                    "PDF document contains zero pages",
-                )
-            if page > page_count:
-                raise _doc_error(
-                    ErrorCode.RESOURCE_NOT_FOUND,
-                    resource_id,
-                    f"Preview page {page} out of range (1..{page_count})",
+                    f"Failed to render PDF preview page {page}: {type(exc).__name__}",
                     page=page,
-                )
-            pdf_page = pdf[page - 1]
-            bitmap = pdf_page.render(scale=eff_dpi / 72.0)
-            base_image = bitmap.to_pil().copy()
-        except ApdContractError:
-            raise
-        except Exception as exc:
-            raise _doc_error(
-                ErrorCode.PDF_VERIFY_FAILED,
-                resource_id,
-                f"Failed to render PDF preview page {page}: {type(exc).__name__}",
-                page=page,
-            ) from exc
-        finally:
-            if bitmap is not None:
-                bitmap.close()
-            if pdf_page is not None:
-                pdf_page.close()
-            if pdf is not None:
-                pdf.close()
+                ) from exc
+            finally:
+                if bitmap is not None:
+                    bitmap.close()
+                if pdf_page is not None:
+                    pdf_page.close()
+                if pdf is not None:
+                    pdf.close()
 
     elif norm_mt in _IMAGE_MEDIA_TYPES:
         render_mode = "IMAGE_RASTER"
