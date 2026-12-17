@@ -17,13 +17,13 @@ export function Button({ className = "", ...props }: HTMLMotionProps<"button">) 
     whileTap={props.disabled ? {} : { scale: 0.96 }} transition={spring} {...props} />;
 }
 
-export function Stepper({ index, count, onChange, unit }: {
-  index: number; count: number; onChange: (index: number) => void; unit: string;
+export function Stepper({ index, count, onChange, unit, loop = true }: {
+  index: number; count: number; onChange: (index: number) => void; unit: string; loop?: boolean;
 }) {
   return <div className="stepper">
-    <Button title={"上一" + unit} onClick={() => onChange((index + count - 1) % count)}><ChevronLeft /></Button>
+    <Button title={"上一" + unit} disabled={!loop && index === 0} onClick={() => onChange((index + count - 1) % count)}><ChevronLeft /></Button>
     <span><b>{String(index + 1).padStart(2, "0")}</b> / {String(count).padStart(2, "0")}</span>
-    <Button title={"下一" + unit} onClick={() => onChange((index + 1) % count)}><ChevronRight /></Button>
+    <Button title={"下一" + unit} disabled={!loop && index === count - 1} onClick={() => onChange((index + 1) % count)}><ChevronRight /></Button>
   </div>;
 }
 

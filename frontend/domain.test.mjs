@@ -1,10 +1,75 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, errorText } from "./src/api.ts";
+import { isBlank, reviewQueues, reviewSources, reviewWarning } from "./src/domain.ts";
 import { actionName, allowed, reasonLabel } from "./src/audit.ts";
 import { applicationChanges, applicationPaths, buildDocumentLabels, centerBboxScroll, clampTraceAnchor, clampZoomScale, correctionTarget, grantPayload, invalidSelection, matchDocuments,
   objectQuery, previewDpi, profileEvidence, sampleNeedsReview, selectedItem, taskDestination, zoomScaleForPreset } from "./src/domain.ts";
 import { auditTrack, canPromote, correctionEvidence, defaultItems, formatBusinessValue, geometry, latestSnapshot, progressUpdate, redAlerts, sources, taskPosition } from "./src/domain.ts";
+
+test("review counts fields once across overlapping issues and omits normal optional blanks", () => {
+  const filled = { field_id: "ok", output_value: "N", page: 1, conflicts: [], render_status: "VERIFIED", alert_level: "GREEN" };
+  const blank = { ...filled, field_id: "optional", output_value: null, render_status: "BLANK",
+    alert_level: "YELLOW", value_source_tier: "ABSTAIN_NULL", reason: "NO_SOURCE_VALUE" };
+  const red = { ...blank, field_id: "red", alert_level: "RED", mapping: { required: true } };
+  const required = { ...blank, field_id: "missing", template_field_id: "required" };
+  const difference = { ...filled, field_id: "diff", conflicts: [{}, {}], alert_level: "YELLOW" };
+  const failed = { ...filled, field_id: "failed", render_status: "FAILED" };
+  const applied = { ...filled, field_id: "default", value_source_tier: "TEMPLATE_DEFAULT", alert_level: "YELLOW" };
+  const check = { ...filled, field_id: "check", reason: "BELOW_CONFIRMATION_THRESHOLD" };
+  const fields = [blank, filled, required, difference, failed, red, applied, check];
+  const queues = reviewQueues(fields, ["red", "required"]);
+  assert.deepEqual(queues.需核对, [red, failed, required, difference, applied, check]);
+  assert.deepEqual(queues.红色预警, [red]);
+  assert.deepEqual(queues.必填缺失, [required, red]);
+  assert.deepEqual(queues.资料不同, [difference]);
+  assert.deepEqual(queues.核对默认值, [applied]);
+  assert.deepEqual(queues.其他提醒, [check]);
+  assert.deepEqual(queues.已填, [filled, difference, applied, check]);
+  assert.deepEqual(queues.留空, [blank, required, red]);
+  assert.deepEqual(queues.全部字段, fields);
+  assert.deepEqual(reviewQueues([blank, filled], []).需核对, []);
+  assert.equal(isBlank({ output_value: "  " }), true);
+  for (const output_value of ["0", 0, false, "否"]) assert.equal(isBlank({ output_value }), false);
+});
+
+test("guidance is based only on the current field's failed quality checks", () => {
+  const field = { field_id: "name", template_field_id: "template" };
+  const check = { ref_id: "name", scope: "FIELD", passed: false, check_name: "historical_date" };
+  const checks = [{ ...check, ref_id: "other" }, { ...check, scope: "DOCUMENT" }, { ...check, passed: true }];
+  assert.equal(reviewWarning(field, { checks }), "");
+  assert.match(reviewWarning(field, { checks: [...checks, check] }), /日期/);
+  assert.match(reviewWarning(field, { checks: [{ ...check, ref_id: "template", check_name: "ein_format" }] }), /号码/);
+});
+
+test("each review category follows the page and field coordinates without changing the report", () => {
+  const field = { conflicts: [], alert_level: "RED", page: 1 };
+  const right = { ...field, pct_rect: { yPct: 12, xPct: 55 } };
+  const left = { ...field, pct_rect: { yPct: 12, xPct: 5 } };
+  const last = { ...field, page: 2 };
+  const fields = [last, right, left];
+  assert.deepEqual(reviewQueues(fields, []).红色预警, [left, right, last]);
+  assert.deepEqual(fields, [last, right, left]);
+});
+
+test("grouping preserves exact spelling, the source index and every page beyond the first three", () => {
+  const current = { doc_id: "A", page: 1, normalized_value: "BrightCrate", evidence_snippet: "BrightCrate" };
+  const other = { ...current, doc_id: "EIN", normalized_value: "BRIGHTCRATE" };
+  const matches = [1, 2, 3, 4].map(page => ({ ...current, page }));
+  const field = { conflicts: [{ candidates: [other, ...matches] }], output_value: "BrightCrate",
+    inputs: [{}], render_status: "VERIFIED", value_source_tier: "DOCUMENT_EXTRACTED" };
+  const result = reviewSources(field);
+  assert.equal(result.caseOnly, true);
+  assert.deepEqual(result.groups.map(group => [group.matches, group.items.length]), [[true, 4], [false, 1]]);
+  assert.deepEqual(result.records, [...matches, other]);
+  assert.equal(reviewSources({ ...field, inputs: [{}, {}] }).caseOnly, false);
+  assert.equal(reviewSources({ ...field, render_status: "FAILED" }).groups.some(group => group.matches), false);
+  const composite = reviewSources({ ...field, conflicts: ["first", "second"].map(field_path => ({
+    field_path, candidates: [{ ...current }],
+  })) });
+  assert.deepEqual(composite.groups.map(group => group.path), ["first", "second"]);
+  assert.equal(composite.records.length, 2);
+});
 
 test("PDF rectangles use a bottom-left origin and the server's raster DPI", () => {
   const page = { width: 1275, height: 1650 };

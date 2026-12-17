@@ -33,6 +33,81 @@ async function loginFromAutofill(obs) {
   await page.getByRole("navigation", { name: "功能导航" }).waitFor({ timeout: 20000 });
 }
 
+async function checkReviewQueue(obs) {
+  const { page } = obs;
+  const reading = page.getByRole("region", { name: "字段复核" });
+  const filters = reading.getByRole("group", { name: "筛选字段" });
+  const selected = filters.getByRole("button", { pressed: true });
+  assert.match(await selected.innerText(), /需核对/);
+  const total = Number((await filters.getByRole("button", { name: /全部字段/ }).innerText()).match(/\d+/)[0]);
+  const count = Number((await selected.innerText()).match(/\d+/)[0]);
+  assert.equal(total, 166);
+  assert.equal(count, 7, "Six red alerts and one different spelling, excluding optional blanks");
+
+  await filters.getByRole("button", { name: /资料不同/ }).click();
+  const company = reading.getByText("完整法律公司名称", { exact: true });
+  await company.waitFor();
+  assert.doesNotMatch(await reading.innerText(), /异文|级依据/);
+  assert.equal(await reading.getByText("BrightCrate Global LLC", { exact: true }).count(), 1);
+  assert.equal(await reading.getByText("BRIGHTCRATE GLOBAL LLC", { exact: true }).count(), 1);
+  await page.locator(".desk .paper img").first().waitFor();
+  await reading.getByText("不同之处在于大小写，请对照原件核实。").waitFor();
+  await obs.capture("02a-review-differences");
+  await reading.getByRole("button", { name: /EIN · 第 1 页/ }).click();
+  const source = page.getByRole("dialog", { name: "原件溯源" });
+  await source.getByText("EIN · 第 1 页", { exact: true }).waitFor();
+  await source.locator(".paper img").waitFor();
+  await obs.capture("02b-original-source");
+  await source.getByRole("button", { name: "关闭" }).click();
+  await source.waitFor({ state: "hidden" });
+  assert.match(await selected.innerText(), /资料不同/);
+  await page.getByRole("button", { name: /^质检报告/ }).click();
+  const report = page.getByRole("dialog", { name: "成品质检报告" });
+  await report.getByText(/资料差异 · 1 组/).waitFor();
+  assert.doesNotMatch(await report.innerText(), /异文/);
+  await report.getByRole("button", { name: "关闭" }).click();
+  await report.waitFor({ state: "hidden" });
+
+  await reading.getByRole("button", { name: "找字段" }).click();
+  const catalog = page.getByRole("dialog", { name: /复核清单/ });
+  await catalog.getByRole("button", { name: /^红色预警/ }).click();
+  const rows = catalog.locator(".scroll button.line");
+  const size = await rows.count();
+  assert.equal(size, 6);
+  const names = await rows.locator("div").evaluateAll(items => items.map(item => item.firstChild.textContent));
+  await rows.first().click();
+  await catalog.waitFor({ state: "hidden" });
+  const position = reading.locator(".stepper span");
+  const previous = reading.getByTitle("上一项");
+  const following = reading.getByTitle("下一项");
+  async function assertItem(i) {
+    assert.match(await selected.innerText(), /红色预警/);
+    assert.equal(await reading.locator(".tag.bad").innerText(), "红色预警");
+    assert.deepEqual((await position.innerText()).match(/\d+/g).map(Number), [i + 1, size]);
+    assert.equal(await reading.locator(".subtitle strong").innerText(), names[i]);
+  }
+  await assertItem(0);
+  assert.ok(await previous.isDisabled());
+  await following.click();
+  await assertItem(1);
+  await reading.locator(".decision").getByRole("button", { name: "下一项" }).click();
+  await assertItem(2);
+  await previous.click();
+  await assertItem(1);
+  await page.keyboard.press("ArrowRight");
+  await assertItem(2);
+  await page.keyboard.press("ArrowLeft");
+  await assertItem(1);
+  await obs.capture("02c-within-queue");
+  await reading.getByRole("button", { name: "找字段" }).click();
+  await rows.last().click();
+  await catalog.waitFor({ state: "hidden" });
+  await assertItem(size - 1);
+  assert.ok(await following.isDisabled());
+  await reading.getByRole("button", { name: "返回需核对" }).click();
+  assert.match(await selected.innerText(), /需核对/);
+}
+
 export async function runScenario1(browser, artifactsDir) {
   const { templatePdf, einPdf, articlesPdf, noticePdf } = resolveSamplePaths();
   const obs = await createObservedPage(browser, artifactsDir, "s1-operator-loop");
@@ -102,15 +177,17 @@ export async function runScenario1(browser, artifactsDir) {
     });
     await obs.capture("02-workbench-initial-fill");
 
+    await checkReviewQueue(obs);
+
     // 3a. In-place correction on an existing exception field (without switching account)
-    // Open catalog, try 异文 first, then scan 红警 / 全部 for an existing correctable profile field
+    // Open catalog, try 资料不同 first, then scan 红色预警 / 全部字段 for an existing correctable profile field
     let correctedInPlace = false;
-    for (const tabName of ["异文", "红警", "全部"]) {
+    for (const tabName of ["资料不同", "红色预警", "全部字段"]) {
       if (correctedInPlace) break;
       await page.locator("button.catalog").click();
       const cat = page.getByRole("dialog", { name: /复核清单/ });
       await cat.waitFor({ state: "visible", timeout: 10000 });
-      await cat.getByRole("button", { name: tabName, exact: true }).click();
+      await cat.getByRole("button", { name: new RegExp("^" + tabName + "\\s*\\d+$") }).click();
       const items = cat.locator(".scroll button.line");
       const count = await items.count();
       if (count === 0) {
@@ -118,11 +195,11 @@ export async function runScenario1(browser, artifactsDir) {
         await cat.waitFor({ state: "hidden", timeout: 10000 });
         continue;
       }
-      const limit = tabName === "全部" ? Math.min(count, 25) : Math.min(count, 10);
+      const limit = tabName === "全部字段" ? Math.min(count, 25) : Math.min(count, 10);
       for (let i = 0; i < limit; i++) {
         await items.nth(i).click();
         await cat.waitFor({ state: "hidden", timeout: 10000 });
-        const actionBtn = page.locator(".decision button").filter({ hasText: /原地解决|纠错或补录/ }).first();
+        const actionBtn = page.locator(".decision button").filter({ hasText: /修改档案|补录档案/ }).first();
         if (await actionBtn.isVisible()) {
           await actionBtn.click();
           const corrDialog = page.getByRole("dialog");
@@ -133,7 +210,7 @@ export async function runScenario1(browser, artifactsDir) {
             .catch(() => {});
           const editInput = corrDialog.getByLabel("修正为");
           if (await editInput.count()) {
-            const adoptBtn = corrDialog.getByRole("button", { name: "采用此项异文" });
+            const adoptBtn = corrDialog.getByRole("button", { name: "用这个值" });
             if (await adoptBtn.count()) {
               await adoptBtn.first().click();
             } else {
@@ -156,7 +233,7 @@ export async function runScenario1(browser, artifactsDir) {
         if (i + 1 < limit) {
           await page.locator("button.catalog").click();
           await cat.waitFor({ state: "visible", timeout: 10000 });
-          await cat.getByRole("button", { name: tabName, exact: true }).click();
+          await cat.getByRole("button", { name: new RegExp("^" + tabName + "\\s*\\d+$") }).click();
         }
       }
     }
@@ -166,18 +243,19 @@ export async function runScenario1(browser, artifactsDir) {
     await page.locator("button.catalog").click();
     const catMissing = page.getByRole("dialog", { name: /复核清单/ });
     await catMissing.waitFor({ state: "visible", timeout: 10000 });
+    await catMissing.getByRole("button", { name: /^全部字段/ }).click();
     await catMissing.getByLabel("查找表单项").fill("授权签字人");
     const signerItem = catMissing.locator(".scroll button.line").first();
     if ((await signerItem.count()) > 0) {
       await signerItem.click();
     } else {
       await catMissing.getByLabel("查找表单项").fill("");
-      await catMissing.getByRole("button", { name: "留空", exact: true }).click();
+      await catMissing.getByRole("button", { name: /^留空/ }).click();
       await catMissing.locator(".scroll button.line").first().click();
     }
     await catMissing.waitFor({ state: "hidden", timeout: 10000 });
 
-    const suppBtn = page.locator(".decision button").filter({ hasText: /原地解决|纠错或补录/ }).first();
+    const suppBtn = page.locator(".decision button").filter({ hasText: /修改档案|补录档案/ }).first();
     await suppBtn.waitFor({ state: "visible", timeout: 10000 });
     await suppBtn.click();
 

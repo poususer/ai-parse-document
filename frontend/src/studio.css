@@ -148,9 +148,6 @@
   & .dock {
     padding: 6px 11px; background: #ffffffed; border-radius: 28px;
     box-shadow: 0 5px 18px #192f5a13,0 1px 2px #1c2f481f; position: relative;
-    & .catalog { margin-left: 5px; padding: 0 9px 0 14px; width: auto; height: 26px; gap: 6px; border-left: 1px solid var(--line); border-radius: 0; }
-    & .catalog svg:last-child { width: 13px; }
-    & .catalog:hover:enabled { background: transparent; }
   }
   & .reading { position: relative; width: min(77%,500px); justify-self: center; margin-right: 5%; padding: 20px 0 6vh; }
   & .eyebrow { color: var(--blue); gap: 8px; font-weight: 650; font-size: 14px; }
@@ -170,11 +167,6 @@
     letter-spacing: -.055em; margin: 10px 0 13px; overflow-wrap: anywhere;
     &.medium { font-size: clamp(28px,2.6vw,42px); }
     &.long { font-size: clamp(23px,2vw,34px); }
-  }
-  & .caption { color: var(--muted); font-size: 13px; margin-bottom: 12px;
-    & .btn { font-weight: 500; gap: 5px; }
-    & svg { width: 14px; height: 14px; }
-    & b { color: var(--ink); }
   }
   & .evidence { display: grid; gap: clamp(9px,1.4vh,16px); }
   & .slip {
@@ -366,7 +358,7 @@
     & .desk { padding-left: 0; }
     & .stack { width: min(72%,355px); min-width: 0; }
     & .traces { display: none; }
-    & .dock .catalog, & .segments .btn { font-size: 12px; }
+    & .segments .btn { font-size: 12px; }
     & .secondary .desk { padding-bottom: 0; }
     & .blueprint { width: 100%; }
     & .decision .btn { font-size: 13px; }

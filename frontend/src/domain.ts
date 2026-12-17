@@ -100,6 +100,7 @@ export interface Field {
 }
 export interface Report {
   items: Field[];
+  checks?: { scope: string; ref_id: string; check_name: string; reason: string | null; passed: boolean }[];
   conflicts: Conflict[];
   has_red_alerts: boolean;
   summary: { verified_count: number; blank_count: number; failed_count: number };
@@ -168,11 +169,87 @@ export function profileEvidence(field: Pick<Field, "conflicts" | "evidence">) {
     evidence: field.evidence.filter(hasDisplay),
   });
 }
-export function order(field: Field) {
-  if (field.conflicts.length) return 0;
-  if (field.alert_level === "RED") return field.evidence.length ? 1 : 2;
-  return field.evidence.length ? 3 : field.output_value != null ? 4 : 5;
+
+export function reviewWarning(field: Field, report: Report) {
+  const failure = report.checks?.find(check => check.scope === "FIELD" && !check.passed &&
+    (check.ref_id === field.field_id || check.ref_id === field.template_field_id));
+  if (!failure) return "";
+  switch (failure.check_name) {
+    case "historical_date": return "日期未通过检查，请核对格式和日期是否晚于填表日。";
+    case "document_expiry": return failure.reason === "DOCUMENT_EXPIRED" ?
+      "填表时证件已过期，请补充有效证件。" : "请核对证件有效期的日期格式。";
+    case "evidence_grounding": return "原件依据未通过检查，请核对对应页或补传资料。";
+    case "confidence_threshold": return "这项内容需要人工核实，请对照原件检查。";
+    case "email_format": return "邮箱格式有误，请核对地址。";
+    case "zip_format": return "邮编格式有误，请核对邮编。";
+    case "ein_format": case "cbp_number_format": case "ssn_format":
+    case "mrz_check_digit": case "aba_routing_check_digit": case "luhn_check_digit":
+      return "号码未通过校验，请对照原件逐位核对。";
+    default: return "";
+  }
 }
+
+export function isBlank(field: Field) {
+  return field.render_status === "BLANK" || field.output_value == null || !String(field.output_value).trim();
+}
+
+export function reviewQueues(fields: Located[], missingRequired: string[]) {
+  const missingIds = new Set(missingRequired);
+  const all = [...fields].sort((a, b) => a.page - b.page ||
+    (a.pct_rect?.yPct ?? 100) - (b.pct_rect?.yPct ?? 100) ||
+    (a.pct_rect?.xPct ?? 100) - (b.pct_rect?.xPct ?? 100));
+  const red = all.filter(f => f.alert_level === "RED");
+  const failed = all.filter(f => f.render_status === "FAILED");
+  const missing = all.filter(f => missingIds.has(f.field_id) || missingIds.has(f.template_field_id) ||
+    (f.mapping?.required && isBlank(f)));
+  const differences = all.filter(f => f.conflicts.length > 0);
+  const defaults = all.filter(f => f.value_source_tier === "TEMPLATE_DEFAULT");
+  // Overlapping filters are intentional. A field appears only once in the default queue.
+  const attention = new Set([...red, ...failed, ...missing, ...differences, ...defaults]);
+  // Empty optional fields also carry a yellow alert when no source value exists.
+  const other = all.filter(f => !attention.has(f) &&
+    ((f.alert_level === "YELLOW" && !isBlank(f)) || f.reason === "BELOW_CONFIRMATION_THRESHOLD"));
+  return {
+    "需核对": [...attention, ...other],
+    "红色预警": red,
+    "必填缺失": missing,
+    "资料不同": differences,
+    "写入失败": failed,
+    "核对默认值": defaults,
+    "其他提醒": other,
+    "全部字段": all,
+    "已填": all.filter(f => f.render_status === "VERIFIED" && !isBlank(f)),
+    "留空": all.filter(isBlank),
+  };
+}
+
+export type ReviewQueues = ReturnType<typeof reviewQueues>;
+export type ReviewFilter = keyof ReviewQueues;
+
+export function reviewSources(field: Field) {
+  const direct = field.conflicts.length <= 1 && field.inputs.length <= 1 &&
+    field.value_source_tier === "DOCUMENT_EXTRACTED" && field.render_status === "VERIFIED";
+  const current = direct ? field.output_value : null;
+  // Separate inputs of composite fields before comparing candidates or deduplicating evidence.
+  const inputs = field.conflicts.some(group => group.candidates.length)
+    ? field.conflicts.map(group => ({ path: group.field_path, records: sources({ conflicts: [group], evidence: [] }) }))
+    : [{ path: "", records: sources(field) }];
+  const groups = inputs.flatMap(({ path, records }) => {
+    const byValue = new Map<string, Source[]>();
+    for (const source of records) {
+      const value = source.normalized_value ?? "";
+      const matches = byValue.get(value) ?? [];
+      matches.push(source);
+      byValue.set(value, matches);
+    }
+    return [...byValue].map(([value, items]) => ({ path, value, items, matches: value === current }));
+  });
+  groups.sort((a, b) => Number(b.matches) - Number(a.matches));
+  const caseOnly = !!current && groups.length > 1 && groups[0]!.matches &&
+    groups.every(({ value }) => value.toLowerCase() === current.toLowerCase() && formatBusinessValue(value) === value);
+  return { caseOnly, groups, records: groups.flatMap(group => group.items) };
+}
+
 export function geometry(widget: Widget, sheet: Sheet, dpi: number) {
   const [left, bottom, right, top] = widget.rect;
   const x = dpi / 72 / sheet.width * 100;

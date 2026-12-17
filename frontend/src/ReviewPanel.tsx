@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
 import { Check, Circle, Download, ShieldAlert } from "lucide-react";
 import { download, get, list, read, write } from "./api";
-import { applicationChanges, applicationPaths, buildDocumentLabels, centerBboxScroll, correctionEvidence, correctionTarget, formatBusinessValue, profileEvidence, sources,
+import { applicationChanges, applicationPaths, buildDocumentLabels, centerBboxScroll, correctionEvidence, correctionTarget, formatBusinessValue, profileEvidence, reviewWarning,
+  type ReviewFilter, type ReviewQueues,
   type Application, type Batch, type BatchDocument, type DocumentLabel, type Mapping, type Task, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
 import type { Book } from "./Workbench";
 import { SheetProofViewport, useSheetViewport } from "./Paper";
@@ -12,47 +13,62 @@ import { Button, Choice, Dialog, Loading, Stepper, Switch, TextBox, percent, saf
 export type Panel = "tasks" | "preview" | "zoom" | "catalog" | "defaults" | "sign" | "edit" | "application" | "report" | "source";
 interface Props {
   panel: Panel; book: Book; field?: Located; sheet?: Sheet; source: number; alerts: string[];
-  defaults: Located[]; operator: boolean; companyName: string; upload?: () => void; resolve: (field: Located) => void;
-  close: () => void; open: (id: string) => void; select: (item: Located) => void;
+  defaults: Located[]; operator: boolean; companyName: string; upload?: () => void;
+  close: () => void; open: (id: string) => void; select: (item: Located, filter?: ReviewFilter) => void;
+  category: ReviewFilter; records: Source[];
 }
-export function ReviewPanel({ panel, book, field, sheet, source, alerts, defaults, operator, companyName, upload, resolve, close, open, select }: Props) {
-  const { task, report, sheets, fields } = book;
+export function ReviewFilters({ queues, selected, change, catalog = false }: {
+  queues: ReviewQueues; selected: ReviewFilter; change: (category: ReviewFilter) => void; catalog?: boolean;
+}) {
+  const filters = Object.keys(queues) as ReviewFilter[];
+  const visible = filters.filter(name => catalog || name === selected || name === "需核对" ||
+    (queues[name].length > 0 && name !== "已填" && name !== "留空"));
+  return <div className="review-filters" role="group" aria-label="筛选字段">
+    {visible.map(name => <Button key={name} aria-pressed={selected === name}
+      onClick={() => change(name)}>{name} <b>{queues[name].length}</b></Button>)}
+  </div>;
+}
+
+export function ReviewPanel({ panel, book, field, sheet, source, records, category, alerts, defaults, operator, companyName, upload, close, open, select }: Props) {
+  const { task, report, sheets, fields, queues } = book;
   const redFields = fields.filter(f => f.alert_level === "RED");
   const [confirmed, confirmIdentity] = useState(false);
   const [checked, setChecked] = useState<number[]>([]);
   const [page, setPage] = useState(sheet ? sheets.indexOf(sheet) : 0);
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("全部");
+  const [filter, setFilter] = useState(category);
   const { pending, message, run, setMessage } = useRequest();
   const dismiss = () => { if (!pending) close(); };
   if (panel === "catalog") {
-    const options = ["全部", "红警", "异文", "已填", "留空"];
-    const filtered = fields.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()) &&
-      (filter === "全部" || (filter === "红警" && item.alert_level === "RED") ||
-        (filter === "异文" && item.conflicts.length) || (filter === "已填" && item.output_value != null) ||
-        (filter === "留空" && item.output_value == null)));
-    return <Dialog title={`复核清单 · ${filtered.length} 项`} close={close}>
-      <TextBox label="查找表单项" value={query} change={setQuery} />
-      <div className="segments">{options.map(name => <Button key={name} aria-pressed={name === filter}
-        onClick={() => setFilter(name)}>{name}</Button>)}</div>
+    const filtered = queues[filter].filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+    return <Dialog title={`复核清单 · ${filtered.length} 项`} close={close} size="large">
+      <ReviewFilters queues={queues} selected={filter} change={setFilter} catalog />
+      <TextBox label="查找表单项" placeholder={"在“" + filter + "”中搜索"} value={query} change={setQuery} />
+      {!filtered.length && <div className="row wrap">当前分类没有匹配项
+        {query && <Button className="light" onClick={() => setQuery("")}>清空搜索</Button>}
+        {filter !== "全部字段" && <Button className="light" onClick={() => setFilter("全部字段")}>查全部字段</Button>}
+      </div>}
       <div className="scroll">{filtered.map(item => <Button className="line" key={item.field_id} aria-pressed={field === item}
-        onClick={() => select(item)}>
+        onClick={() => select(item, filter)}>
         <div>{item.name}<small>第 {item.page} 页 · {formatBusinessValue(item.output_value)}</small></div>
         {item.alert_level === "RED" ? <ShieldAlert className="bad" /> : <span>{percent(item.confidence_score)}</span>}
       </Button>)}</div>
     </Dialog>;
   }
-  if (panel === "report") return <Dialog title="成品质检报告" close={close}>
-    <h3>可信度 {percent(task.task_trust_score)} · {alerts.length} 项红警</h3>
+  if (panel === "report") return <Dialog title="成品质检报告" size="large" close={close}>
+    <h3 className={alerts.length ? "bad" : ""}>可信度 {percent(task.task_trust_score)} · {alerts.length} 项红警</h3>
     <p>已核验 {report.summary.verified_count} 项，留空 {report.summary.blank_count} 项，写入失败 {report.summary.failed_count} 项。
       另有 {report.uncovered_documents.length} 份资料未覆盖。</p>
-    {report.missing_required.length > 0 && <div className="notice">缺少必填资料
-      {fields.filter(f => report.missing_required.includes(f.field_id) || report.missing_required.includes(f.template_field_id)).map(f =>
-        <Button className="line" key={f.field_id} onClick={() => select(f)}>{f.name}</Button>)}
+    {queues.需核对.length > 0 && <div className="notice">需核对的字段
+      {queues.需核对.map(f => <Button className="line" key={f.field_id} onClick={() => select(f, "需核对")}>
+        <div>{f.name}<small>{f.render_status === "FAILED" ? "写入失败" : queues.必填缺失.includes(f) ?
+          "缺少必填资料" : reviewWarning(f, report) || formatBusinessValue(f.output_value)}</small></div>
+        {f.alert_level === "RED" && <ShieldAlert className="bad" />}
+      </Button>)}
     </div>}
-    <h3>异文 · {report.conflicts.length} 组</h3>
+    <h3>资料差异 · {report.conflicts.length} 组</h3>
     {report.conflicts.map((group,i) => <div className="notice" key={i}>
-      <strong>{pathName(group.field_path)} · 采纳 {formatBusinessValue(group.selected_value)}</strong>
+      <strong>{pathName(group.field_path)} · {group.selected_value == null ? "尚未选用" : "选用 " + formatBusinessValue(group.selected_value)}</strong>
       {group.candidates.map((item,j) => {
         const doc = book.docLabels[item.doc_id];
         return <p key={j} className={item.normalized_value !== group.selected_value ? "warn" : ""} title={doc?.fullName}>
@@ -87,7 +103,7 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
           onClick={() => setChecked(old => old.includes(i) ? old.filter(n => n !== i) : [...old,i])}>
           {checked.includes(i) ? <Check /> : <Circle />}<div>{formatBusinessValue(label, "")}</div>
         </Button>
-        {item && <Button className="light" disabled={pending} onClick={() => resolve(item)}>原地解决</Button>}
+        {item && <Button className="light" disabled={pending} onClick={() => select(item)}>查看并处理</Button>}
       </div>;
     })}</div>
     {!!alerts.length && upload && <Button disabled={pending} onClick={upload}>去补传资料</Button>}
@@ -99,12 +115,13 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
         setMessage("文件校验通过，已开始下载。");
       })}><Download />签发并下载</Button>
   </Dialog>;
-  if (panel === "source" && field) return <Evidence records={sources(field)} initial={source} docLabels={book.docLabels} close={close} />;
+  if (panel === "source" && field) return <Evidence records={records} initial={source} docLabels={book.docLabels} close={close} />;
   const refill = async (application: Application) => {
     const next = await write<Task>(book.path + "/application", { application, use_latest_profile: true }, undefined, "PATCH");
     open(next.task_id);
   };
   if (panel === "application") return <ApplicationDialog maps={book.maps} current={task.application ?? {}}
+    priority={field?.mapping && applicationPaths([field.mapping])}
     submit={refill} close={close} upload={upload} />;
   if (panel === "edit" && field && task.company_id) return <Correction company={task.company_id}
     paths={profilePaths(field)} title={field.name} close={close} upload={upload} refill={() => refill({})} />;
@@ -245,11 +262,11 @@ export function profilePaths(field: Located) {
     .filter(path => correctionTarget(path));
 }
 
-export function ApplicationDialog({ maps, current, submit, close, upload }: {
+export function ApplicationDialog({ maps, current, priority = [], submit, close, upload }: {
   maps: Mapping[]; current?: Application; submit: (values: Application) => Promise<void>;
-  close: () => void; upload?: () => void;
+  close: () => void; upload?: () => void; priority?: string[];
 }) {
-  const paths = [...new Set([...applicationPaths(maps), ...Object.keys(current ?? {})])];
+  const paths = [...new Set([...priority, ...applicationPaths(maps), ...Object.keys(current ?? {})])];
   const [edits, change] = useState<Record<string, string>>({});
   const labels = Object.fromEntries(paths.map(path => {
     const field = maps.find(m => m.field_paths.includes(path));
@@ -329,7 +346,7 @@ export function Correction({ company, paths, title, close, refill, saved, upload
   };
   return <Dialog wide title={done ? "新版档案已保存" : title} close={dismiss}>
     {!current ? <Loading {...data} /> : done ? <>
-      <p>已保存为第 {done.version_no} 版档案。</p>
+      <p>已保存为第 {done.version_no} 版档案。{refill && "重填后，修改才会出现在新的申请表里。"}</p>
       {refill && <Button className="primary" disabled={pending} onClick={() => void run(() => refill(done))}>用新版档案重填</Button>}
       <Button disabled={pending} onClick={dismiss}>完成</Button>
     </> : !current.eligible.includes(target) ? <>
@@ -354,7 +371,7 @@ export function Correction({ company, paths, title, close, refill, saved, upload
             [path, standardPaths[path] ?? title + " · 第 " + (i+1) + " 项"]))}
             value={target} change={path => { choose(path); setIndex(0); setValue(""); setManual(false); setSnippet(""); }} />
           <p>当前值　{formatBusinessValue(item?.normalized_value)}</p>
-          {source?.normalized_value && <Button className="light" onClick={() => setValue(String(source.normalized_value))}>采用此项异文</Button>}
+          {source?.normalized_value && <Button className="light" onClick={() => setValue(String(source.normalized_value))}>用这个值</Button>}
           <TextBox label={item ? "修正为" : "补录值"} value={value} change={setValue} />
           <TextBox label="处理理由" value={reason} change={setReason} />
           {conflict && message ? <Button className="light" onClick={() => {
