@@ -230,12 +230,14 @@ function Reading({ datasets, data, active, runs, tab, reload, change, choose }: 
       </section>
     </div>
     <AnimatePresence>
-      {panel === "runs" && <Dialog title="评测记录与近期得分" close={close}>
+      {panel === "runs" && <Dialog size="medium" title="评测记录与近期得分" close={close}>
         <div className="scroll">{runs.map(r => <Button key={r.task_id} className="line" aria-pressed={active === r}
           onClick={() => { choose(r.task_id); close(); }}>
           <div>{date(r.created_at)}<small>{parser ? "解析评测" : r.mode === "ONLINE" ? "在线质检" : "离线回归"}</small></div>
           {statusText(r.status)}</Button>)}</div>
-        {!parser && points.map((p,i) => <p key={i}>{date(p.created_at)} · {safeText(p.model_name)} · {p.total_score ?? "暂无评分"}</p>)}
+        {!parser && points.length > 0 && <div className="points-scroll">
+          {points.map((p,i) => <p key={i}>{date(p.created_at)} · {safeText(p.model_name)} · {p.total_score ?? "暂无评分"}</p>)}
+        </div>}
         <Button className="light" onClick={reload}>刷新记录</Button>
       </Dialog>}
       {panel === "history" && <Dialog title="用途与生效历史" close={close}>

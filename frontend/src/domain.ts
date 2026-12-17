@@ -136,7 +136,7 @@ function isBetterSource(candidate: Source, current: Source) {
   }
   return false;
 }
-export function sources(field: Field) {
+export function sources(field: Pick<Field, "conflicts" | "evidence">) {
   const candidates = field.conflicts.flatMap(group => group.candidates);
   const hasConflict = candidates.length > 0;
   const records = hasConflict ? candidates : field.evidence;
@@ -157,6 +157,16 @@ export function sources(field: Field) {
     }
   }
   return deduped;
+}
+export function profileEvidence(field: Pick<Field, "conflicts" | "evidence">) {
+  const hasDisplay = (source: Source) => Boolean(source.evidence_snippet || source.bbox);
+  return sources({
+    conflicts: field.conflicts.map(group => ({
+      ...group,
+      candidates: group.candidates.filter(hasDisplay),
+    })),
+    evidence: field.evidence.filter(hasDisplay),
+  });
 }
 export function order(field: Field) {
   if (field.conflicts.length) return 0;
@@ -459,5 +469,21 @@ export function clampTraceAnchor(
     clippedTop: rawY < minY - 0.5,
     clippedBottom: rawY > maxY + 0.5,
     clippedRight: paperRect.right > maxX + 1,
+  };
+}
+
+export function centerBboxScroll(
+  paperRect: { left: number; top: number; width: number; height: number },
+  viewportRect: { left: number; top: number },
+  viewportScroll: { clientWidth: number; clientHeight: number; scrollLeft: number; scrollTop: number },
+  bbox: readonly number[],
+) {
+  if (bbox.length !== 4 || paperRect.width <= 0 || paperRect.height <= 0 ||
+    viewportScroll.clientWidth <= 0 || viewportScroll.clientHeight <= 0) return;
+  const cx = paperRect.left + paperRect.width * ((bbox[0]! + bbox[2]!) / 2);
+  const cy = paperRect.top + paperRect.height * ((bbox[1]! + bbox[3]!) / 2);
+  return {
+    left: Math.max(0, viewportScroll.scrollLeft + (cx - viewportRect.left) - viewportScroll.clientWidth / 2),
+    top: Math.max(0, viewportScroll.scrollTop + (cy - viewportRect.top) - viewportScroll.clientHeight / 2),
   };
 }

@@ -2,10 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowRight, Building2, Check, ChevronRight, FilePlus2, FolderOpen, Inbox, Lock, Plus, ScanLine } from "lucide-react";
 import { digest, get, list, request, write, type User } from "./api";
-import { applicationPaths, correctionTarget, hasResult, matchDocuments, pendingTask, selectedItem, type Application, type Batch, type Company, type Mapping, type Profile, type Task, type Template } from "./domain";
+import { applicationPaths, correctionTarget, hasResult, matchDocuments, pendingTask, profileEvidence, selectedItem, type Application, type Batch, type Company, type DocumentLabel, type Mapping, type Profile, type Task, type Template } from "./domain";
 import { pathName, standardPaths, templateName } from "./mapping";
 import { Folder } from "./Paper";
-import { ApplicationDialog, Correction, needsReview, SourcePreview, type ProfileField } from "./ReviewPanel";
+import { ApplicationDialog, Correction, loadDocumentLabels, needsReview, SourcePreview, type ProfileField } from "./ReviewPanel";
 import { Progress } from "./Tasks";
 import { Unavailable, useSelection, Button, Choice, Dialog, FilePicker, Loading, Stepper, TextBox, displayValue, rise, safeText, spring, statusText, useData, useRequest } from "./ui";
 
@@ -184,8 +184,7 @@ function fieldValue(value: unknown) {
 }
 
 function evidenceFor(item: ProfileField) {
-  return [...item.conflicts.flatMap(c => c.candidates), ...item.evidence]
-    .filter(e => e.evidence_snippet || e.bbox);
+  return profileEvidence(item);
 }
 
 function Profiles({ company, reviewer, picker, fill, start, disabled, upload, notice, saved, mappings, refill }: {
@@ -203,12 +202,23 @@ function Profiles({ company, reviewer, picker, fill, start, disabled, upload, no
   const id = selected?.profile_version_id;
   const current = !!id && id === company?.active_profile_version_id;
   const details = useData(id ?? "", async () => {
-    if (!id) return [];
+    if (!id) return { fields: [] as ProfileField[], docLabels: {} as Record<string, DocumentLabel> };
     const items = await list<ProfileField>(root + "/profile-versions/" + id + "/fields");
     const rank = (i: ProfileField) => Number(needsReview(i)) * 2 + Number(!!evidenceFor(i).length);
-    return items.sort((a,b) => rank(b) - rank(a));
+    items.sort((a,b) => rank(b) - rank(a));
+    const docIds = items.flatMap(item => [
+      ...item.evidence.map(e => e.doc_id),
+      ...item.conflicts.flatMap(c => c.candidates.map(cand => cand.doc_id)),
+    ]);
+    const docLabels = await loadDocumentLabels({
+      batchId: selected?.batch_id,
+      companyId: company?.company_id,
+      docIds,
+    }).catch(() => ({}));
+    return { fields: items, docLabels };
   });
-  const records = details.data ?? [];
+  const records = details.data?.fields ?? [];
+  const docLabels = details.data?.docLabels ?? {};
   const exceptions = records.filter(needsReview);
   const missing = [...new Set([...mappings.flatMap(m => m.field_paths), ...Object.keys(standardPaths)])]
     .filter(path => correctionTarget(path) && !records.some(f => f.field_path === path));
@@ -263,18 +273,20 @@ function Profiles({ company, reviewer, picker, fill, start, disabled, upload, no
         upload && <Button className="primary" onClick={upload}><FilePlus2 />资料入库</Button>)}
     </section>
     <AnimatePresence>
-      {field && <Compare field={field} close={() => setField(undefined)} />}
+      {field && <Compare key={field.profile_field_id} field={field} docLabels={docLabels} close={() => setField(undefined)} />}
       {edit && company && <Correction company={company.company_id} paths={edit} title="档案纠错与补录"
         close={() => setEdit(undefined)} saved={profile => saved(profile.version_no)} refill={refill} upload={upload} />}
     </AnimatePresence>
   </>;
 }
 
-function Compare({ field, close }: { field: ProfileField; close: () => void }) {
+function Compare({ field, docLabels, close }: {
+  field: ProfileField; docLabels?: Record<string, DocumentLabel>; close: () => void;
+}) {
   const [index, setIndex] = useState(0);
-  return <Dialog wide title="原件对照" close={close}>
+  return <Dialog size="document" title="原件对照" close={close}>
     <strong>{pathName(field.field_path)} · {fieldValue(field.normalized_value)}</strong>
-    <SourcePreview records={evidenceFor(field)} index={index} setIndex={setIndex} />
+    <SourcePreview records={evidenceFor(field)} index={index} setIndex={setIndex} docLabels={docLabels} />
   </Dialog>;
 }
 

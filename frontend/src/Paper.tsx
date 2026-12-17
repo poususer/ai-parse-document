@@ -272,7 +272,7 @@ export function useSheetViewport(
     const paper = vp.querySelector(".paper");
     if (paper) observer.observe(paper);
     return () => observer.disconnect();
-  }, [measureViewport, sheet?.page, options?.expanded, options?.fullscreen]);
+  }, [measureViewport, sheet?.page, sheet?.width, sheet?.height, options?.expanded, options?.fullscreen]);
 
   const effectiveScale = zoomMode === "custom"
     ? customScale
@@ -332,7 +332,7 @@ export function useSheetViewport(
     };
     vp.addEventListener("wheel", onWheel, { passive: false });
     return () => vp.removeEventListener("wheel", onWheel);
-  }, [sheet?.page, options?.expanded, options?.fullscreen]);
+  }, [sheet?.page, sheet?.width, sheet?.height, options?.expanded, options?.fullscreen]);
 
   const onPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -418,6 +418,33 @@ export function ZoomControls({ zoomMode, zoomPercent, dpi, onSelect }: {
     {zoomMode === "custom" && <span className="zoom-readout" aria-label="当前缩放比例">{zoomPercent}%</span>}
     <span className={"dpi-pill" + (dpi === 300 ? " hd" : "")} title="当前渲染清晰度">{dpi} DPI</span>
   </div>;
+}
+
+export function SheetProofViewport({ sheet, path, bbox, viewport, large = false }: {
+  sheet: Sheet;
+  path: string;
+  bbox?: number[];
+  viewport: ReturnType<typeof useSheetViewport>;
+  large?: boolean;
+}) {
+  return <>
+    <div className="proof-toolbar">
+      <ZoomControls
+        zoomMode={viewport.zoomMode}
+        zoomPercent={viewport.zoomPercent}
+        dpi={viewport.dpi}
+        onSelect={viewport.selectPreset}
+      />
+      {viewport.pannable && <span className="desk-hint">拖移平移 · Ctrl+滚轮缩放</span>}
+    </div>
+    <div
+      {...viewport.viewportProps}
+      className={"proof proof-viewport" + (large ? " large" : "") + (viewport.pannable ? " pannable" : "") + (viewport.dragging ? " dragging" : "")}>
+      <div className="proof-sheet" style={viewport.paperWidth ? { width: viewport.paperWidth } : undefined}>
+        <Page sheet={sheet} path={path} bbox={bbox} dpi={viewport.dpi} />
+      </div>
+    </div>
+  </>;
 }
 
 type Link = {

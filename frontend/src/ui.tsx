@@ -27,8 +27,10 @@ export function Stepper({ index, count, onChange, unit }: {
   </div>;
 }
 
-export function Dialog({ title, close, children, wide = false }: {
-  title: string; close: () => void; children: ReactNode; wide?: boolean;
+export type DialogSize = "default" | "medium" | "wide" | "large" | "document";
+
+export function Dialog({ title, close, children, wide = false, size }: {
+  title: string; close: () => void; children: ReactNode; wide?: boolean; size?: DialogSize;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -36,7 +38,8 @@ export function Dialog({ title, close, children, wide = false }: {
     node.showModal();
     return () => node.close();
   }, []);
-  return <motion.dialog ref={dialog} aria-label={title} className={wide ? "wide" : ""}
+  const resolvedSize = size ?? (wide ? "wide" : "default");
+  return <motion.dialog ref={dialog} aria-label={title} className={resolvedSize === "default" ? "" : resolvedSize}
     onCancel={event => { event.preventDefault(); close(); }}
     onClick={event => { if (event.target === event.currentTarget) close(); }}
     {...rise}>

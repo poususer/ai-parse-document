@@ -36,7 +36,7 @@ function AuditTrail({ initial, close }: { initial: Filter; close: () => void }) 
   }
   const apply = (next: typeof filter) => { setFilter(next); setPage(0); setDraft(undefined); };
   const invalid = draft && draft.created_from && draft.created_to && draft.created_from >= draft.created_to;
-  return <Dialog wide title="审计轨迹" close={close}>
+  return <Dialog size="large" title="审计轨迹" close={close}>
     <div className="row spread wrap">
       <div className="segments">{(Object.keys(filters) as Filter[]).map(f => <Button key={f}
         aria-pressed={filter.action === filters[f]} onClick={() => apply({ ...filter, action: filters[f] })}>{f}</Button>)}</div>
@@ -162,7 +162,7 @@ function ReleaseQueue({ close }: { close: () => void }) {
     setNotice(decision === "APPROVE" ? "已批准副本" : "已驳回副本");
     choose(undefined); setReason(""); queue.reload();
   });
-  return <Dialog title="待复核副本" close={() => { if (!pending) close(); }}>
+  return <Dialog size="medium" title="待复核副本" close={() => { if (!pending) close(); }}>
     {notice && <p role="status">{notice}</p>}
     {!queue.data ? <Loading {...queue} /> : <div className="scroll">
       {!queue.data.length && <p>暂无待复核副本</p>}

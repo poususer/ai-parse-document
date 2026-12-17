@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, errorText } from "./src/api.ts";
 import { actionName, allowed, reasonLabel } from "./src/audit.ts";
-import { applicationChanges, applicationPaths, buildDocumentLabels, clampTraceAnchor, clampZoomScale, correctionTarget, grantPayload, invalidSelection, matchDocuments,
-  objectQuery, previewDpi, sampleNeedsReview, selectedItem, taskDestination, zoomScaleForPreset } from "./src/domain.ts";
+import { applicationChanges, applicationPaths, buildDocumentLabels, centerBboxScroll, clampTraceAnchor, clampZoomScale, correctionTarget, grantPayload, invalidSelection, matchDocuments,
+  objectQuery, previewDpi, profileEvidence, sampleNeedsReview, selectedItem, taskDestination, zoomScaleForPreset } from "./src/domain.ts";
 import { auditTrack, canPromote, correctionEvidence, defaultItems, formatBusinessValue, geometry, latestSnapshot, progressUpdate, redAlerts, sources, taskPosition } from "./src/domain.ts";
 
 test("PDF rectangles use a bottom-left origin and the server's raster DPI", () => {
@@ -325,4 +325,51 @@ test("trace anchors stay exact inside viewport and clamp gracefully to viewport 
   const zoomedWide = clampTraceAnchor({ left: 40, right: 1200, top: 100, height: 1000 }, vp, pct);
   assert.equal(zoomedWide.x, 800);
   assert.equal(zoomedWide.clippedRight, true);
+});
+
+test("profileEvidence deduplicates same document block to cleanest snippet and preserves distinct conflict values", () => {
+  const noisy = { doc_id: "d1", page: 1, element_id: "p1-e2", evidence_snippet: "Header | Company: BrightCrate LLC" };
+  const clean = { doc_id: "d1", page: 1, element_id: "p1-e2", evidence_snippet: "Company: BrightCrate LLC" };
+  const empty = { doc_id: "d1", page: 1, element_id: "p1-e9", evidence_snippet: "" };
+  const deduped = profileEvidence({ conflicts: [], evidence: [empty, noisy, clean] });
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].evidence_snippet, "Company: BrightCrate LLC");
+
+  const conflicted = profileEvidence({
+    conflicts: [{
+      candidates: [
+        { ...noisy, normalized_value: "BrightCrate LLC" },
+        { ...clean, normalized_value: "BrightCrate LLC" },
+        { doc_id: "d2", page: 2, element_id: "p2-e1", evidence_snippet: "Name: BrightCrate Global LLC", normalized_value: "BrightCrate Global LLC" },
+      ],
+    }],
+    evidence: [clean],
+  });
+  assert.equal(conflicted.length, 2);
+  assert.equal(conflicted[0].evidence_snippet, "Company: BrightCrate LLC");
+  assert.equal(conflicted[1].normalized_value, "BrightCrate Global LLC");
+
+  // Falls back to evidence if conflict candidates lack both snippet and bbox
+  const fallback = profileEvidence({
+    conflicts: [{ candidates: [empty] }],
+    evidence: [{ doc_id: "d3", page: 1, element_id: "p1-e1", evidence_snippet: "", bbox: [0.1, 0.2, 0.3, 0.4] }],
+  });
+  assert.equal(fallback.length, 1);
+  assert.deepEqual(fallback[0].bbox, [0.1, 0.2, 0.3, 0.4]);
+});
+
+test("centerBboxScroll centers bbox across zoom scales and clamps negative scroll targets", () => {
+  const vpRect = { left: 100, top: 80 };
+  const scroll = { clientWidth: 1000, clientHeight: 600, scrollLeft: 0, scrollTop: 0 };
+  // Paper 1200x1600, bbox center at (0.5, 0.75) -> paper local (600, 1200), client (700, 1280)
+  const centered = centerBboxScroll({ left: 100, top: 80, width: 1200, height: 1600 }, vpRect, scroll, [0.4, 0.7, 0.6, 0.8]);
+  assert.deepEqual(centered, { left: 100, top: 900 });
+
+  // At 200% zoom (paper 2400x3200), bbox center scales proportionally
+  const zoomed = centerBboxScroll({ left: 100, top: 80, width: 2400, height: 3200 }, vpRect, scroll, [0.4, 0.7, 0.6, 0.8]);
+  assert.deepEqual(zoomed, { left: 700, top: 2100 });
+
+  // Top-left bbox clamps to 0
+  const clamped = centerBboxScroll({ left: 100, top: 80, width: 1200, height: 1600 }, vpRect, scroll, [0.02, 0.02, 0.1, 0.08]);
+  assert.deepEqual(clamped, { left: 0, top: 0 });
 });

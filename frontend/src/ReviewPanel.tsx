@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useReducedMotion } from "motion/react";
 import { Check, Circle, Download, ShieldAlert } from "lucide-react";
 import { download, get, list, read, write } from "./api";
-import { applicationChanges, applicationPaths, buildDocumentLabels, correctionEvidence, correctionTarget, formatBusinessValue, sources,
-  type Application, type Batch, type DocumentLabel, type Mapping, type Task, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
+import { applicationChanges, applicationPaths, buildDocumentLabels, centerBboxScroll, correctionEvidence, correctionTarget, formatBusinessValue, profileEvidence, sources,
+  type Application, type Batch, type BatchDocument, type DocumentLabel, type Mapping, type Task, type Conflict, type Located, type Preview, type Profile, type Sheet, type Source } from "./domain";
 import type { Book } from "./Workbench";
-import { Page, useSheetViewport, ZoomControls } from "./Paper";
+import { SheetProofViewport, useSheetViewport } from "./Paper";
 import { fieldName, pathName, standardPaths, templateName } from "./mapping";
 import { Button, Choice, Dialog, Loading, Stepper, Switch, TextBox, percent, safeText, useData, useRequest } from "./ui";
 
@@ -112,28 +113,40 @@ export function ReviewPanel({ panel, book, field, sheet, source, alerts, default
     fullscreen={panel === "zoom"} close={close} />;
 }
 
+export async function loadDocumentLabels(options: {
+  batchId?: string | null;
+  companyId?: string | null;
+  docIds: Iterable<string>;
+}): Promise<Record<string, DocumentLabel>> {
+  const referenced = [...new Set(options.docIds)].filter(Boolean);
+  if (!referenced.length) return {};
+  const docs: BatchDocument[] = [];
+  const known = new Set<string>();
+  const collect = (batch: Batch | null | undefined) => {
+    for (const doc of batch?.documents ?? []) {
+      if (!known.has(doc.doc_id)) {
+        known.add(doc.doc_id);
+        docs.push(doc);
+      }
+    }
+  };
+  if (options.batchId) {
+    collect(await get<Batch>("/batches/" + encodeURIComponent(options.batchId)).catch(() => null));
+  }
+  if (options.companyId && referenced.some(id => !known.has(id))) {
+    const companyBatches = await list<Batch>("/batches?company_id=" + encodeURIComponent(options.companyId)).catch(() => []);
+    for (const batch of companyBatches) collect(batch);
+  }
+  return buildDocumentLabels(docs);
+}
+
 function ProofDialog({ sheets, page, setPage, path, fullscreen, close }: {
   sheets: Sheet[]; page: number; setPage: (page: number) => void; path: string; fullscreen: boolean; close: () => void;
 }) {
   const sheet = sheets[page]!;
   const viewport = useSheetViewport(sheet, { initialPreset: "fit-width", fullscreen });
-  return <Dialog title="水印预览" close={close} wide>
-    <div className="proof-toolbar">
-      <ZoomControls
-        zoomMode={viewport.zoomMode}
-        zoomPercent={viewport.zoomPercent}
-        dpi={viewport.dpi}
-        onSelect={viewport.selectPreset}
-      />
-      {viewport.pannable && <span className="desk-hint">拖移平移 · Ctrl+滚轮缩放</span>}
-    </div>
-    <div
-      {...viewport.viewportProps}
-      className={"proof" + (fullscreen ? " large" : "") + (viewport.pannable ? " pannable" : "") + (viewport.dragging ? " dragging" : "")}>
-      <div className="proof-sheet" style={viewport.paperWidth ? { width: viewport.paperWidth } : undefined}>
-        <Page sheet={sheet} path={path} dpi={viewport.dpi} />
-      </div>
-    </div>
+  return <Dialog title="水印预览" close={close} size="document">
+    <SheetProofViewport sheet={sheet} path={path} viewport={viewport} large={fullscreen} />
     <Stepper index={page} count={sheets.length} unit="页" onChange={setPage} />
   </Dialog>;
 }
@@ -142,7 +155,7 @@ function Evidence({ records, initial, docLabels, close }: {
   records: Source[]; initial: number; docLabels?: Record<string, DocumentLabel>; close: () => void;
 }) {
   const [index, setIndex] = useState(initial);
-  return <Dialog title="原件溯源" close={close} wide>
+  return <Dialog title="原件溯源" close={close} size="document">
     <SourcePreview records={records} index={index} setIndex={setIndex} docLabels={docLabels} />
   </Dialog>;
 }
@@ -150,25 +163,70 @@ function Evidence({ records, initial, docLabels, close }: {
 export function SourcePreview({ records, index, setIndex, docLabels }: {
   records: Source[]; index: number; setIndex: (index: number) => void; docLabels?: Record<string, DocumentLabel>;
 }) {
-  const source = records[index]!;
-  const doc = docLabels?.[source.doc_id];
-  const path = "/documents/" + source.doc_id;
-  const data = useData(path + ":" + source.page + ":" + index + ":" + source.artifact_id, async () => {
+  const source = records[index] ?? records[0];
+  const doc = source ? docLabels?.[source.doc_id] : undefined;
+  const path = source ? "/documents/" + source.doc_id : "";
+  const sourceKey = source
+    ? `${path}:${source.page}:${index}:${source.artifact_id ?? ""}:${source.element_id ?? ""}`
+    : "empty";
+  const data = useData(sourceKey, async () => {
+    if (!source) return {};
     const params = source.artifact_id ? "?artifact_id=" + encodeURIComponent(source.artifact_id) : "";
     const [preview, page] = await Promise.all([
       get<Preview>(path + "/preview"),
       get<{ elements: { element_id: string; bbox?: number[] }[] }>(path + "/pages/" + source.page + params),
     ]);
-    return { sheet: preview.preview_supported && preview.pages.find(s => s.page === source.page),
-      bbox: source.bbox ?? page.elements.find(e => e.element_id === source.element_id)?.bbox };
+    return {
+      sheet: preview.preview_supported ? preview.pages.find(s => s.page === source.page) : undefined,
+      bbox: source.bbox ?? page.elements.find(e => e.element_id === source.element_id)?.bbox,
+    };
   });
+  const sheet = data.data?.sheet;
+  const bbox = data.data?.bbox;
+  const viewport = useSheetViewport(sheet, { initialPreset: "fit-width" });
+  const reduced = useReducedMotion();
+  const autoCenteredKeyRef = useRef("");
+  const focusKey = sheet && viewport.paperWidth
+    ? `${sourceKey}:${bbox?.length === 4 ? bbox.join(",") : "top"}`
+    : "";
+
+  useEffect(() => {
+    if (!focusKey || autoCenteredKeyRef.current === focusKey) return;
+    const raf = window.requestAnimationFrame(() => {
+      const vp = viewport.viewportRef.current;
+      if (!vp) return;
+      if (!bbox || bbox.length !== 4) {
+        autoCenteredKeyRef.current = focusKey;
+        vp.scrollTo({ left: 0, top: 0, behavior: reduced ? "auto" : "smooth" });
+        return;
+      }
+      const paper = vp.querySelector<HTMLElement>(".paper");
+      if (!paper) return;
+      const target = centerBboxScroll(
+        paper.getBoundingClientRect(),
+        vp.getBoundingClientRect(),
+        vp,
+        bbox,
+      );
+      if (!target) return;
+      autoCenteredKeyRef.current = focusKey;
+      vp.scrollTo({ left: target.left, top: target.top, behavior: reduced ? "auto" : "smooth" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [focusKey, bbox, viewport.viewportRef, reduced]);
+
+  if (!source) return null;
+
   return <>
     <div className="row spread"><strong title={doc?.fullName}>{doc ? `${doc.label} · ` : ""}第 {source.page} 页</strong>
       <Stepper index={index} count={records.length} unit="份" onChange={setIndex} /></div>
     <blockquote>{safeText(source.evidence_snippet ?? source.normalized_value)}</blockquote>
-    {!data.data ? <Loading {...data} /> : data.data.sheet ? <div className="proof">
-      <Page sheet={data.data.sheet} path={path} bbox={data.data.bbox} />
-    </div> : <p>此原件暂不支持水印预览。</p>}
+    {!data.data ? <Loading {...data} /> : sheet ? <SheetProofViewport
+      sheet={sheet}
+      path={path}
+      bbox={bbox}
+      viewport={viewport}
+    /> : <p>此原件暂不支持水印预览。</p>}
   </>;
 }
 
@@ -242,8 +300,7 @@ export function Correction({ company, paths, title, close, refill, saved, upload
   const [reason, setReason] = useState("");
   const [done, setDone] = useState<Profile>();
   const { pending, message, run, conflict, setMessage } = useRequest({ [target]: pathName(target) });
-  const records = item ? [...item.conflicts.flatMap(c => c.candidates), ...item.evidence]
-    .filter(e => e.evidence_snippet || e.bbox) : [];
+  const records = item ? profileEvidence(item) : [];
   const custom = manual || !records.length;
   const batch = current?.profile.batch_id;
   const documents = useData(batch ?? "", async () => batch ? (await get<Batch>("/batches/" + batch)).documents : []);

@@ -104,7 +104,7 @@ export function Datasets({ open, initial, user }: { open: OpenRun; initial: stri
           const created = await write<Dataset>(root, { dataset_key: name.trim(), kind: "GOLDEN" });
           setId(created.dataset_id); setName(""); refresh();
         })}>新建黄金集</Button>
-      </Dialog> : dialog === "切换" ? <Dialog title="全部数据集" close={close}>
+      </Dialog> : dialog === "切换" ? <Dialog size="medium" title="全部数据集" close={close}>
         <div className="scroll">{sets.map(s => <Button className="line" key={s.dataset_id} aria-pressed={selected === s}
           onClick={() => { setId(s.dataset_id); close(); }}><div>{safeText(s.dataset_key)}
           <small>第 {s.version_no} 版 · {s.sample_count} 份样本</small></div>{statusText(s.status)}</Button>)}
@@ -174,7 +174,7 @@ function DatasetDetail({ user, dataset, templates, refresh, llm, deployed, start
   const replace = (sample: Sample) => {
     setReplacement(sample); setName(sample.sample_ref); setTemplate(sample.template_id ?? "");
   };
-  return <Dialog title={replacement ? "替换样本" : mode} close={() => { if (!pending) close(); }}>
+  return <Dialog size={listing ? "medium" : undefined} title={replacement ? "替换样本" : mode} close={() => { if (!pending) close(); }}>
     <p>{safeText(dataset.dataset_key)} · 第 {dataset.version_no} 版 · {dataset.sample_count} 份样本</p>
     {listing ? !samples.data ? <Loading {...samples} /> : removing ? <>
       <p>确认从草稿移除「{safeText(removing.sample_ref)}」？</p>
