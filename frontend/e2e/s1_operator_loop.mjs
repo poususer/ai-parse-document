@@ -6,10 +6,32 @@ import {
   chooseDropdown,
   createObservedPage,
   ensureTemplatePublished,
-  login,
+  BASE_URL,
+  DEFAULT_PASSWORD,
   openNav,
   resolveSamplePaths,
 } from "./helpers.mjs";
+
+async function loginFromAutofill(obs) {
+  const { page } = obs;
+  await page.goto(BASE_URL + "/", { waitUntil: "networkidle" });
+  const submit = page.getByRole("button", { name: "登录" });
+  await submit.click();
+  await page.getByText("请输入账号", { exact: true }).waitFor();
+  assert.equal(await page.getByLabel("账号").evaluate(input => input === document.activeElement), true);
+  await page.reload({ waitUntil: "networkidle" });
+  await page.getByLabel("密码").waitFor();
+  // Reproduce a password manager that sets both DOM values without input/change events.
+  await page.locator("form").evaluate((form, credentials) => {
+    form.querySelector('[autocomplete="username"]').value = credentials.email;
+    form.querySelector('[autocomplete="current-password"]').value = credentials.password;
+  }, { email: OPERATOR_EMAIL, password: DEFAULT_PASSWORD });
+  assert.equal(await submit.isEnabled(), true);
+  assert.equal(await submit.evaluate(button => getComputedStyle(button).opacity), "1");
+  await page.screenshot({ path: path.join(obs.scenarioDir, "00-autofill-ready.png") });
+  await submit.click();
+  await page.getByRole("navigation", { name: "功能导航" }).waitFor({ timeout: 20000 });
+}
 
 export async function runScenario1(browser, artifactsDir) {
   const { templatePdf, einPdf, articlesPdf, noticePdf } = resolveSamplePaths();
@@ -20,7 +42,7 @@ export async function runScenario1(browser, artifactsDir) {
 
   try {
     await ensureTemplatePublished(page, templatePdf);
-    await login(page, OPERATOR_EMAIL);
+    await loginFromAutofill(obs);
 
     // 1. Create company and upload 3 sample PDFs -> seal batch -> parse
     await openNav(page, "收件档案");

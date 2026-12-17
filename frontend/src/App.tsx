@@ -38,9 +38,7 @@ function Brand() {
 }
 
 function Entrance({ enter }: { enter: (user: User) => void }) {
-  const [name, setName] = useState("");
-  const [secret, setSecret] = useState("");
-  const { pending, message, run } = useRequest();
+  const { pending, message, setMessage, run } = useRequest();
   const reduced = useReducedMotion();
   const turn = useMotionValue(0);
   const angle = useSpring(turn, { stiffness: 104, damping: 17 });
@@ -52,18 +50,30 @@ function Entrance({ enter }: { enter: (user: User) => void }) {
       {[0,1,2].map(i => <motion.i className="insert" key={i}
         initial={{ rotate: 0 }} animate={{ rotate: (i+1) * (pending ? 0 : 3), y: pending ? 0 : -i*9 }}
         transition={{ ...spring, delay: i * 0.07 }} />)}
-      <motion.form className="letter" animate={{ rotate: pending ? 0 : 3, y: pending ? 8 : 0 }}
+      <motion.form className="letter" noValidate animate={{ rotate: pending ? 0 : 3, y: pending ? 8 : 0 }}
         onSubmit={event => {
           event.preventDefault();
-          void run(async () => enter(await login(name.trim(), secret)));
+          if (pending) return;
+          // Password managers can populate the controls without firing input events.
+          const form = event.currentTarget;
+          const data = new FormData(form);
+          const subject = String(data.get("subject") ?? "").trim();
+          const password = String(data.get("password") ?? "");
+          if (!subject || !password) {
+            setMessage(subject ? "请输入密码" : "请输入账号");
+            const missing = form.elements.namedItem(subject ? "password" : "subject");
+            if (missing instanceof HTMLInputElement) missing.focus();
+            return;
+          }
+          void run(async () => enter(await login(subject, password)));
         }}>
         <Clip />
         <div className="row spread"><Brand /><Fingerprint className="print" /></div>
         <div><h1>开卷</h1><p>使用内网账号登录单证工作台</p></div>
-        <TextBox label="账号" autoComplete="username" required value={name} change={setName} />
-        <TextBox label="密码" type="password" autoComplete="current-password" required value={secret} change={setSecret} />
+        <TextBox label="账号" name="subject" autoComplete="username" required />
+        <TextBox label="密码" name="password" type="password" autoComplete="current-password" required />
         {message && <small role="alert">{message}</small>}
-        <Button className="primary" type="submit" disabled={pending || !name.trim() || !secret}>
+        <Button className="primary" type="submit" disabled={pending}>
           {pending ? "核验身份中" : "登录"}<ArrowRight />
         </Button>
       </motion.form>
@@ -128,7 +138,7 @@ function Workspace({ user }: { user: User }) {
           </Button>)}
         </LayoutGroup>
       </nav>
-      <Button className="access" onClick={() => setAccount(true)} title="切换身份">
+      <Button className="access" onClick={() => setAccount(true)} title="切换身份" aria-label={"切换身份 · " + (labels[0] ?? "身份")}>
         <ShieldCheck />{labels[0] ?? "身份"}
       </Button>
     </aside>

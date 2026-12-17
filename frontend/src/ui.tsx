@@ -122,10 +122,13 @@ export function Switch({ label, checked, onChange, disabled }: {
   </div>;
 }
 
-export function TextBox({ label, value, change, ...props }: {
-  label: string; value: string; change: (value: string) => void;
-} & React.InputHTMLAttributes<HTMLInputElement>) {
-  return <label>{label}<input className="entry" value={value} onChange={event => change(event.target.value)} {...props} /></label>;
+type TextBoxProps = React.InputHTMLAttributes<HTMLInputElement> & { label: string } & (
+  { value: string; change: (value: string) => void } | { value?: never; change?: never }
+);
+
+export function TextBox({ label, value, change, ...props }: TextBoxProps) {
+  return <label>{label}<input className="entry" value={value}
+    onChange={change && (event => change(event.target.value))} {...props} /></label>;
 }
 
 export function Choice({ label, value, options, change, searchable = false }: {
