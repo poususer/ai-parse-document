@@ -1327,105 +1327,116 @@ class FillingService:
                 task_uuid=task_uuid,
             )
 
-            stmt = (
-                sa.select(FillFieldResultModel, TemplateFieldModel.field_id)
-                .join(
-                    TemplateFieldModel,
-                    FillFieldResultModel.template_field_id == TemplateFieldModel.id,
-                )
-                .where(FillFieldResultModel.fill_task_id == task_uuid)
+            page_rows, meta = self._field_page(
+                session,
+                subject=subject,
+                task_uuid=task_uuid,
+                filters=filters,
+                sort_field=sort_field,
+                descending=descending,
+                cursor_tuple=cursor_tuple,
+                limit=limit,
             )
-            if parsed_tier is not None:
-                stmt = stmt.where(FillFieldResultModel.value_source_tier == parsed_tier.value)
-            if parsed_rs is not None:
-                stmt = stmt.where(FillFieldResultModel.render_status == parsed_rs.value)
-            if parsed_alert is not None:
-                stmt = stmt.where(FillFieldResultModel.alert_level == parsed_alert.value)
+            items = [
+                FillTaskFieldItem(**self._field_values(result, field_id))
+                for result, field_id, _ in page_rows
+            ]
+            return items, meta
 
+    def _field_page(
+        self,
+        session: Session,
+        *,
+        subject: AuthenticatedSubject,
+        task_uuid: uuid.UUID,
+        filters: dict[str, Any],
+        sort_field: str,
+        descending: bool,
+        cursor_tuple: list[Any] | None,
+        limit: int,
+    ) -> tuple[list[tuple[FillFieldResultModel, str, bool]], dict[str, Any]]:
+        """Page authorized results. The same filters constrain the query and signed cursor."""
+        result = FillFieldResultModel
+        field = TemplateFieldModel
+        stmt = (
+            sa.select(result, field.field_id, field.required)
+            .join(field, result.template_field_id == field.id)
+            .where(result.fill_task_id == task_uuid)
+        )
+        for name, column in (
+            ("value_source_tier", result.value_source_tier),
+            ("render_status", result.render_status),
+            ("alert_level", result.alert_level),
+        ):
+            if filters.get(name) is not None:
+                stmt = stmt.where(column == filters[name])
+        if filters.get("exceptions_only"):
+            stmt = stmt.where(
+                sa.or_(
+                    result.alert_level.in_([AlertLevel.YELLOW.value, AlertLevel.RED.value]),
+                    result.render_status != RenderStatus.VERIFIED.value,
+                )
+            )
+
+        if sort_field == "created_at":
+            primary: Any = result.created_at
+        elif sort_field == "render_status":
+            primary = result.render_status
+        else:
+            primary = field.field_id
+        if cursor_tuple is not None:
+            if len(cursor_tuple) != 2:
+                label = "report" if "exceptions_only" in filters else "fill field"
+                raise ApdContractError(ErrorCode.REQ_INVALID, f"Invalid {label} cursor")
+            raw, tie = cursor_tuple
+            value = datetime.fromisoformat(str(raw)) if sort_field == "created_at" else str(raw)
+            last_id = _parse_uuid(str(tie), field_name="cursor_id")
+            later = primary < value if descending else primary > value
+            tied = result.id < last_id if descending else result.id > last_id
+            stmt = stmt.where(sa.or_(later, sa.and_(primary == value, tied)))
+
+        order = sa.desc if descending else sa.asc
+        rows = session.execute(stmt.order_by(order(primary), order(result.id)).limit(limit + 1))
+        page = [(item, fid, required) for item, fid, required in rows]
+        has_more = len(page) > limit
+        next_cursor = None
+        if has_more:
+            page.pop()
+            last, field_id, _ = page[-1]
             if sort_field == "created_at":
-                primary_col: Any = FillFieldResultModel.created_at
+                last_value = last.created_at.isoformat()
             elif sort_field == "render_status":
-                primary_col = FillFieldResultModel.render_status
+                last_value = last.render_status
             else:
-                primary_col = TemplateFieldModel.field_id
-
-            if cursor_tuple is not None:
-                if len(cursor_tuple) != 2:
-                    raise ApdContractError(ErrorCode.REQ_INVALID, "Invalid fill field cursor")
-                raw_primary, raw_tie = cursor_tuple
-                last_primary: Any = (
-                    datetime.fromisoformat(str(raw_primary))
-                    if sort_field == "created_at"
-                    else str(raw_primary)
-                )
-                last_tie = _parse_uuid(str(raw_tie), field_name="cursor_id")
-                if descending:
-                    stmt = stmt.where(
-                        sa.or_(
-                            primary_col < last_primary,
-                            sa.and_(
-                                primary_col == last_primary, FillFieldResultModel.id < last_tie
-                            ),
-                        )
-                    )
-                else:
-                    stmt = stmt.where(
-                        sa.or_(
-                            primary_col > last_primary,
-                            sa.and_(
-                                primary_col == last_primary, FillFieldResultModel.id > last_tie
-                            ),
-                        )
-                    )
-
-            order_primary = primary_col.desc() if descending else primary_col.asc()
-            order_tie = (
-                FillFieldResultModel.id.desc() if descending else FillFieldResultModel.id.asc()
+                last_value = field_id
+            next_cursor = encode_signed_cursor(
+                secret=self._settings.hmac_key,
+                user_id=str(subject.user_uuid),
+                permission_fingerprint=subject.permission_fingerprint,
+                filters=filters,
+                sort_field=sort_field,
+                descending=descending,
+                last_values=[last_value, str(last.id)],
             )
-            rows = session.execute(stmt.order_by(order_primary, order_tie).limit(limit + 1)).all()
+        return page, {"next_cursor": next_cursor, "has_more": has_more, "limit": limit}
 
-            has_more = len(rows) > limit
-            page_rows = rows[:limit]
-
-            items: list[FillTaskFieldItem] = []
-            for ffr, field_id_str in page_rows:
-                prov = ffr.provenance or {}
-                raw_inputs = prov.get("inputs") or []
-                items.append(
-                    FillTaskFieldItem(
-                        template_field_id=str(ffr.template_field_id),
-                        field_id=field_id_str,
-                        output_value=ffr.output_value,
-                        value_source_tier=ValueSourceTier(ffr.value_source_tier),
-                        confidence_score=float(ffr.confidence_score),
-                        alert_level=AlertLevel(ffr.alert_level),
-                        conflicts=[ConflictRecord.model_validate(c) for c in (ffr.conflicts or [])],
-                        render_status=RenderStatus(ffr.render_status),
-                        reason=ffr.reason,
-                        inputs=[ProvenanceInput.model_validate(i) for i in raw_inputs],
-                    )
-                )
-
-            next_cursor: str | None = None
-            if has_more and page_rows:
-                last_ffr, last_fid = page_rows[-1]
-                if sort_field == "created_at":
-                    last_val: Any = last_ffr.created_at.isoformat()
-                elif sort_field == "render_status":
-                    last_val = last_ffr.render_status
-                else:
-                    last_val = last_fid
-                next_cursor = encode_signed_cursor(
-                    secret=self._settings.hmac_key,
-                    user_id=str(subject.user_uuid),
-                    permission_fingerprint=subject.permission_fingerprint,
-                    filters=filters,
-                    sort_field=sort_field,
-                    descending=descending,
-                    last_values=[last_val, str(last_ffr.id)],
-                )
-
-            return items, {"next_cursor": next_cursor, "has_more": has_more, "limit": limit}
+    @staticmethod
+    def _field_values(result: FillFieldResultModel, field_id: str) -> dict[str, Any]:
+        return {
+            "template_field_id": str(result.template_field_id),
+            "field_id": field_id,
+            "output_value": result.output_value,
+            "value_source_tier": ValueSourceTier(result.value_source_tier),
+            "confidence_score": float(result.confidence_score),
+            "alert_level": AlertLevel(result.alert_level),
+            "conflicts": [ConflictRecord.model_validate(c) for c in (result.conflicts or [])],
+            "render_status": RenderStatus(result.render_status),
+            "reason": result.reason,
+            "inputs": [
+                ProvenanceInput.model_validate(i)
+                for i in ((result.provenance or {}).get("inputs") or [])
+            ],
+        }
 
     # ------------------------------------------------------------------
     # 5. GET /fill-tasks/{task_id}/report
@@ -1489,76 +1500,19 @@ class FillingService:
                 size_bytes=rep_obj.size_bytes,
             )
 
-            stmt = (
-                sa.select(
-                    FillFieldResultModel,
-                    TemplateFieldModel.field_id,
-                    TemplateFieldModel.required,
-                )
-                .join(
-                    TemplateFieldModel,
-                    FillFieldResultModel.template_field_id == TemplateFieldModel.id,
-                )
-                .where(FillFieldResultModel.fill_task_id == task_uuid)
+            page_rows, meta = self._field_page(
+                session,
+                subject=subject,
+                task_uuid=task_uuid,
+                filters=filters,
+                sort_field=sort_field,
+                descending=descending,
+                cursor_tuple=cursor_tuple,
+                limit=limit,
             )
-            if exceptions_only:
-                stmt = stmt.where(
-                    sa.or_(
-                        FillFieldResultModel.alert_level.in_(
-                            [AlertLevel.YELLOW.value, AlertLevel.RED.value]
-                        ),
-                        FillFieldResultModel.render_status != RenderStatus.VERIFIED.value,
-                    )
-                )
-
-            if sort_field == "created_at":
-                primary_col: Any = FillFieldResultModel.created_at
-            elif sort_field == "render_status":
-                primary_col = FillFieldResultModel.render_status
-            else:
-                primary_col = TemplateFieldModel.field_id
-
-            if cursor_tuple is not None:
-                if len(cursor_tuple) != 2:
-                    raise ApdContractError(ErrorCode.REQ_INVALID, "Invalid report cursor")
-                raw_primary, raw_tie = cursor_tuple
-                last_primary: Any = (
-                    datetime.fromisoformat(str(raw_primary))
-                    if sort_field == "created_at"
-                    else str(raw_primary)
-                )
-                last_tie = _parse_uuid(str(raw_tie), field_name="cursor_id")
-                if descending:
-                    stmt = stmt.where(
-                        sa.or_(
-                            primary_col < last_primary,
-                            sa.and_(
-                                primary_col == last_primary, FillFieldResultModel.id < last_tie
-                            ),
-                        )
-                    )
-                else:
-                    stmt = stmt.where(
-                        sa.or_(
-                            primary_col > last_primary,
-                            sa.and_(
-                                primary_col == last_primary, FillFieldResultModel.id > last_tie
-                            ),
-                        )
-                    )
-
-            order_primary = primary_col.desc() if descending else primary_col.asc()
-            order_tie = (
-                FillFieldResultModel.id.desc() if descending else FillFieldResultModel.id.asc()
-            )
-            rows = session.execute(stmt.order_by(order_primary, order_tie).limit(limit + 1)).all()
-            has_more = len(rows) > limit
-            page_rows = rows[:limit]
-
             items: list[FillReportFieldItem] = []
             for ffr, field_id_str, is_req in page_rows:
                 prov = ffr.provenance or {}
-                raw_inputs = prov.get("inputs") or []
                 raw_ev = prov.get("evidence") or []
                 pending_action: str | None = None
                 if ffr.render_status == RenderStatus.FAILED.value:
@@ -1572,38 +1526,10 @@ class FillingService:
 
                 items.append(
                     FillReportFieldItem(
-                        template_field_id=str(ffr.template_field_id),
-                        field_id=field_id_str,
-                        output_value=ffr.output_value,
-                        value_source_tier=ValueSourceTier(ffr.value_source_tier),
-                        confidence_score=float(ffr.confidence_score),
-                        alert_level=AlertLevel(ffr.alert_level),
-                        conflicts=[ConflictRecord.model_validate(c) for c in (ffr.conflicts or [])],
-                        render_status=RenderStatus(ffr.render_status),
-                        reason=ffr.reason,
-                        inputs=[ProvenanceInput.model_validate(i) for i in raw_inputs],
+                        **self._field_values(ffr, field_id_str),
                         evidence=[EvidenceRef.model_validate(e) for e in raw_ev],
                         pending_action=pending_action,
                     )
-                )
-
-            next_cursor: str | None = None
-            if has_more and page_rows:
-                last_ffr, last_fid, _ = page_rows[-1]
-                if sort_field == "created_at":
-                    last_val: Any = last_ffr.created_at.isoformat()
-                elif sort_field == "render_status":
-                    last_val = last_ffr.render_status
-                else:
-                    last_val = last_fid
-                next_cursor = encode_signed_cursor(
-                    secret=self._settings.hmac_key,
-                    user_id=str(subject.user_uuid),
-                    permission_fingerprint=subject.permission_fingerprint,
-                    filters=filters,
-                    sort_field=sort_field,
-                    descending=descending,
-                    last_values=[last_val, str(last_ffr.id)],
                 )
 
             task_status = TaskStatus(task_row.status)
@@ -1634,7 +1560,7 @@ class FillingService:
             checks=[QualityCheckItem.model_validate(c) for c in (rep_raw.get("checks") or [])],
             items=items,
         )
-        return report, {"next_cursor": next_cursor, "has_more": has_more, "limit": limit}
+        return report, meta
 
     # ------------------------------------------------------------------
     # 6. POST /fill-tasks/{task_id}/download
