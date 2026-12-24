@@ -225,12 +225,13 @@ def _encode_pil_image(image: Image.Image, fmt: str) -> bytes:
     if fmt == "jpeg":
         rgb = Image.new("RGB", image.size, (255, 255, 255))
         if image.mode == "RGBA":
-            rgb.paste(image, mask=image.split()[3])
+            rgb.paste(image, mask=image.getchannel("A"))
         else:
             rgb.paste(image.convert("RGB"))
         rgb.save(buf, format="JPEG", quality=90, optimize=True)
     else:
-        image.save(buf, format="PNG", optimize=True)
+        # Lossless, interactive previews. Exhaustive compression stalls page turns.
+        image.save(buf, format="PNG", compress_level=5)
     return buf.getvalue()
 
 

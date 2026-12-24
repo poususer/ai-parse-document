@@ -37,7 +37,7 @@ _PIXEL_DIFF_THRESHOLD = 10
 
 
 @dataclass
-class _FieldPrecheckFailure:
+class _FieldFailure:
     detail_code: str
     message: str
     glyph_coverage_ok: bool = True
@@ -128,19 +128,25 @@ def _fit_font_size(
     return None
 
 
-def _count_pixel_diffs(samples_a: bytes, samples_b: bytes) -> int:
-    if len(samples_a) != len(samples_b):
-        return 1
-    diffs = 0
-    # Compare RGB triplets cleanly
-    for idx in range(0, len(samples_a) - 2, 3):
-        if (
-            abs(samples_a[idx] - samples_b[idx]) > _PIXEL_DIFF_THRESHOLD
-            or abs(samples_a[idx + 1] - samples_b[idx + 1]) > _PIXEL_DIFF_THRESHOLD
-            or abs(samples_a[idx + 2] - samples_b[idx + 2]) > _PIXEL_DIFF_THRESHOLD
-        ):
-            diffs += 1
-    return diffs
+def _pixels_changed(before: bytes, after: bytes) -> bool:
+    """A single above-threshold RGB channel proves that the widget is visible."""
+    if len(before) != len(after):
+        return True
+    if before == after:
+        return False
+    return any(abs(a - b) > _PIXEL_DIFF_THRESHOLD for a, b in zip(before, after, strict=True))
+
+
+type _Widgets = list[tuple[int, Any, Any]]
+
+
+def _index_widgets(doc: Any) -> dict[str, _Widgets]:
+    # Keep the parent page alive alongside each PyMuPDF widget.
+    widgets: dict[str, _Widgets] = {}
+    for number, page in enumerate(doc, start=1):
+        for widget in page.widgets():
+            widgets.setdefault(str(widget.field_name or ""), []).append((number, page, widget))
+    return widgets
 
 
 def _resolve_widget_export_value(widget: Any, value: str) -> str | None:
@@ -266,21 +272,14 @@ class LocalPdfEngine:
                     ErrorCode.TEMPLATE_UNSUPPORTED,
                     f"Encrypted template {source.template_id} is unsupported",
                 )
-            # Keep page objects alive so PyMuPDF widget bindings never go stale
-            fill_pages: list[Any] = [fill_doc[idx] for idx in range(fill_doc.page_count)]
-            widgets_by_name: dict[str, list[tuple[int, Any, Any]]] = {}
-            for idx, page in enumerate(fill_pages, start=1):
-                for widget in page.widgets():
-                    name = str(widget.field_name or "")
-                    widgets_by_name.setdefault(name, []).append((idx, page, widget))
-
-            precheck_failures: dict[str, _FieldPrecheckFailure] = {}
+            widgets_by_name = _index_widgets(fill_doc)
+            precheck_failures: dict[str, _FieldFailure] = {}
             expected_exports: dict[str, str] = {}
 
             for field_plan in fill_plan.fields:
                 matched = widgets_by_name.get(field_plan.field_id)
                 if not matched:
-                    precheck_failures[field_plan.field_id] = _FieldPrecheckFailure(
+                    precheck_failures[field_plan.field_id] = _FieldFailure(
                         detail_code="WIDGET_NOT_FOUND",
                         message=f"Field {field_plan.field_id!r} not found in template PDF",
                     )
@@ -298,7 +297,7 @@ class LocalPdfEngine:
                 if is_btn:
                     export_target = _resolve_widget_export_value(first_widget, value)
                     if export_target is None:
-                        precheck_failures[field_plan.field_id] = _FieldPrecheckFailure(
+                        precheck_failures[field_plan.field_id] = _FieldFailure(
                             detail_code="INVALID_EXPORT_VALUE",
                             message=f"Value {value!r} is not a valid widget export value",
                             page=first_page,
@@ -315,7 +314,7 @@ class LocalPdfEngine:
                     field_plan.field_id in self._cjk_allowed_fields
                 )
                 if non_ascii and not field_allows_cjk:
-                    precheck_failures[field_plan.field_id] = _FieldPrecheckFailure(
+                    precheck_failures[field_plan.field_id] = _FieldFailure(
                         detail_code="NON_ASCII_IN_ENGLISH_FIELD",
                         message=(
                             f"Non-ASCII value in ASCII-only field {field_plan.field_id!r} "
@@ -328,7 +327,7 @@ class LocalPdfEngine:
 
                 active_font = self._cjk_font if non_ascii else self._helv_font
                 if not _check_font_glyphs(active_font, value):
-                    precheck_failures[field_plan.field_id] = _FieldPrecheckFailure(
+                    precheck_failures[field_plan.field_id] = _FieldFailure(
                         detail_code="MISSING_FONT_GLYPHS",
                         message=f"Font lacks glyphs required for field {field_plan.field_id!r}",
                         glyph_coverage_ok=False,
@@ -337,11 +336,11 @@ class LocalPdfEngine:
                     continue
 
                 # Pre-check max_length and bounding box fit on all widget occurrences
-                fit_failure: _FieldPrecheckFailure | None = None
+                fit_failure: _FieldFailure | None = None
                 fitted_sizes: list[float] = []
                 for p_num, _, widget in matched:
                     if widget.text_maxlen > 0 and len(value) > widget.text_maxlen:
-                        fit_failure = _FieldPrecheckFailure(
+                        fit_failure = _FieldFailure(
                             detail_code="RENDER_CLIPPED",
                             message=(
                                 f"Value length {len(value)} exceeds /MaxLen {widget.text_maxlen}"
@@ -365,7 +364,7 @@ class LocalPdfEngine:
                         multiline=multiline,
                     )
                     if fitted is None:
-                        fit_failure = _FieldPrecheckFailure(
+                        fit_failure = _FieldFailure(
                             detail_code="RENDER_CLIPPED",
                             message=f"Text overflows widget bounds on page {p_num}",
                             clipped=True,
@@ -405,16 +404,17 @@ class LocalPdfEngine:
         blank_bytes: bytes,
         rendered_bytes: bytes,
         fill_plan: FillPlan,
-        precheck_failures: dict[str, _FieldPrecheckFailure] | None = None,
+        precheck_failures: dict[str, _FieldFailure] | None = None,
         expected_exports: dict[str, str] | None = None,
     ) -> RenderResult:
         """Independently reopen rendered PDF and verify /V, /AP, glyphs, clipping, and pixels."""
         failures = precheck_failures or {}
         exports = expected_exports or {}
 
-        blank_doc: Any = _FITZ.open(stream=blank_bytes, filetype="pdf")
-        reopen_doc: Any = _FITZ.open(stream=rendered_bytes, filetype="pdf")
-        try:
+        with (
+            _FITZ.open(stream=blank_bytes, filetype="pdf") as blank_doc,
+            _FITZ.open(stream=rendered_bytes, filetype="pdf") as reopen_doc,
+        ):
             if reopen_doc.page_count != blank_doc.page_count:
                 raise ApdContractError(
                     ErrorCode.PDF_VERIFY_FAILED,
@@ -422,294 +422,91 @@ class LocalPdfEngine:
                     f"got {reopen_doc.page_count}",
                 )
 
-            blank_pages: list[Any] = [blank_doc[i] for i in range(blank_doc.page_count)]
-            reopen_pages: list[Any] = [reopen_doc[i] for i in range(reopen_doc.page_count)]
-
-            reopen_widgets: dict[str, list[tuple[int, Any, Any]]] = {}
-            for p_idx, page in enumerate(reopen_pages, start=1):
-                for widget in page.widgets():
-                    name = str(widget.field_name or "")
-                    reopen_widgets.setdefault(name, []).append((p_idx, page, widget))
-
+            reopen_widgets = _index_widgets(reopen_doc)
             field_results: list[RenderFieldResult] = []
             check_items: list[RenderCheckItem] = []
             errors: list[ErrorItem] = []
-            verified_count = 0
-            blank_count = 0
-            failed_count = 0
 
-            for field_plan in fill_plan.fields:
-                if field_plan.field_id in failures:
-                    fail = failures[field_plan.field_id]
-                    failed_count += 1
-                    field_results.append(
-                        self._build_field_result(
-                            field_plan,
-                            render_status=RenderStatus.FAILED,
-                            ap_present=fail.ap_present,
-                            glyph_coverage_ok=fail.glyph_coverage_ok,
-                            clipped=fail.clipped,
-                            pixel_diff_detected=fail.pixel_diff_detected,
-                            alert_level=AlertLevel.RED,
-                            reason=fail.detail_code,
-                        )
+            for field in fill_plan.fields:
+                matched = reopen_widgets.get(field.field_id)
+                failure = failures.get(field.field_id)
+                if failure is None and not matched:
+                    failure = _FieldFailure(
+                        "WIDGET_NOT_FOUND_ON_REOPEN",
+                        "Widget missing in reopened PDF",
+                        pixel_diff_detected=False,
                     )
-                    check_items.append(
-                        RenderCheckItem(
-                            field_id=field_plan.field_id,
-                            render_status=RenderStatus.FAILED,
-                            page=fail.page,
-                            detail_code=fail.detail_code,
-                            message=fail.message,
-                        )
-                    )
-                    errors.append(
-                        ErrorItem(
-                            scope=ErrorScope.FIELD,
-                            ref_id=field_plan.template_field_id or field_plan.field_id,
-                            code=ErrorCode.PDF_VERIFY_FAILED,
-                            retryable=False,
-                            page=fail.page,
-                        )
-                    )
-                    continue
 
-                matched = reopen_widgets.get(field_plan.field_id)
-                if not matched:
-                    failed_count += 1
-                    field_results.append(
-                        self._build_field_result(
-                            field_plan,
-                            render_status=RenderStatus.FAILED,
-                            ap_present=False,
-                            glyph_coverage_ok=True,
-                            clipped=False,
-                            pixel_diff_detected=False,
-                            alert_level=AlertLevel.RED,
-                            reason="WIDGET_NOT_FOUND_ON_REOPEN",
-                        )
-                    )
-                    check_items.append(
-                        RenderCheckItem(
-                            field_id=field_plan.field_id,
-                            render_status=RenderStatus.FAILED,
-                            page=1,
-                            detail_code="WIDGET_NOT_FOUND_ON_REOPEN",
-                            message="Widget missing in reopened PDF",
-                        )
-                    )
-                    errors.append(
-                        ErrorItem(
-                            scope=ErrorScope.FIELD,
-                            ref_id=field_plan.template_field_id or field_plan.field_id,
-                            code=ErrorCode.PDF_VERIFY_FAILED,
-                            retryable=False,
-                            page=1,
-                        )
-                    )
-                    continue
-
-                first_page, _, first_w = matched[0]
-
-                if field_plan.output_value is None:
-                    actual_val = str(first_w.field_value or "")
-                    if actual_val not in ("", "Off"):
-                        failed_count += 1
-                        field_results.append(
-                            self._build_field_result(
-                                field_plan,
-                                render_status=RenderStatus.FAILED,
-                                ap_present=_has_ap_stream(reopen_doc, first_w.xref),
-                                glyph_coverage_ok=True,
-                                clipped=False,
+                if failure is None:
+                    assert matched
+                    page, _, first = matched[0]
+                    if field.output_value is None:
+                        ap_present = _has_ap_stream(reopen_doc, first.xref)
+                        if str(first.field_value or "") not in ("", "Off"):
+                            failure = _FieldFailure(
+                                "UNEXPECTED_NON_BLANK_VALUE",
+                                "ABSTAIN_NULL field is non-blank in reopened PDF",
+                                ap_present=ap_present,
                                 pixel_diff_detected=True,
-                                alert_level=AlertLevel.RED,
-                                reason="UNEXPECTED_NON_BLANK_VALUE",
+                                page=page,
                             )
+                    else:
+                        ap_present = True
+                        failure = self._verify_widgets(
+                            blank_doc, reopen_doc, matched, field.field_id,
+                            exports.get(field.field_id, field.output_value),
                         )
-                        check_items.append(
-                            RenderCheckItem(
-                                field_id=field_plan.field_id,
-                                render_status=RenderStatus.FAILED,
-                                page=first_page,
-                                detail_code="UNEXPECTED_NON_BLANK_VALUE",
-                                message="ABSTAIN_NULL field is non-blank in reopened PDF",
-                            )
-                        )
-                        errors.append(
-                            ErrorItem(
-                                scope=ErrorScope.FIELD,
-                                ref_id=field_plan.template_field_id or field_plan.field_id,
-                                code=ErrorCode.PDF_VERIFY_FAILED,
-                                retryable=False,
-                                page=first_page,
-                            )
-                        )
-                        continue
 
-                    blank_count += 1
-                    if field_plan.required:
-                        errors.append(
-                            ErrorItem(
-                                scope=ErrorScope.FIELD,
-                                ref_id=field_plan.template_field_id or field_plan.field_id,
-                                code=ErrorCode.FIELD_REQUIRED_MISSING,
-                                retryable=False,
-                                page=first_page,
-                            )
-                        )
-                    field_results.append(
-                        self._build_field_result(
-                            field_plan,
-                            render_status=RenderStatus.BLANK,
-                            ap_present=_has_ap_stream(reopen_doc, first_w.xref),
-                            glyph_coverage_ok=True,
-                            clipped=False,
-                            pixel_diff_detected=False,
-                        )
+                if failure:
+                    status = RenderStatus.FAILED
+                    page = failure.page
+                    ap_present = failure.ap_present
+                else:
+                    status = (
+                        RenderStatus.BLANK if field.output_value is None else RenderStatus.VERIFIED
                     )
-                    check_items.append(
-                        RenderCheckItem(
-                            field_id=field_plan.field_id,
-                            render_status=RenderStatus.BLANK,
-                            page=first_page,
-                        )
+                field_results.append(
+                    self._build_field_result(
+                        field,
+                        render_status=status,
+                        ap_present=ap_present,
+                        glyph_coverage_ok=failure.glyph_coverage_ok if failure else True,
+                        clipped=failure.clipped if failure else False,
+                        pixel_diff_detected=(
+                            failure.pixel_diff_detected
+                            if failure
+                            else field.output_value is not None
+                        ),
+                        alert_level=AlertLevel.RED if failure else field.alert_level,
+                        reason=failure.detail_code if failure else field.reason,
                     )
-                    continue
-
-                # Verify filled field across all widgets
-                expected_val = exports.get(field_plan.field_id, field_plan.output_value)
-                verify_fail_code: str | None = None
-                verify_fail_msg: str | None = None
-                ap_ok = True
-                pixel_changed = True
-                glyph_ok = True
-                clipped = False
-
-                for p_num, r_page, r_widget in matched:
-                    actual_v = str(r_widget.field_value or "")
-                    if actual_v != expected_val:
-                        verify_fail_code = "VALUE_MISMATCH_ON_REOPEN"
-                        verify_fail_msg = (
-                            f"Reopened /V {actual_v!r} does not match expected {expected_val!r}"
-                        )
-                        break
-
-                    if not _has_ap_stream(reopen_doc, r_widget.xref):
-                        ap_ok = False
-                        verify_fail_code = "MISSING_APPEARANCE_STREAM"
-                        verify_fail_msg = f"Widget {field_plan.field_id!r} has no /AP /N stream"
-                        break
-
-                    is_btn = int(r_widget.field_type) in (
-                        _WIDGET_TYPE_CHECKBOX,
-                        _WIDGET_TYPE_RADIO,
+                )
+                check_items.append(
+                    RenderCheckItem(
+                        field_id=field.field_id,
+                        render_status=status,
+                        page=page,
+                        detail_code=failure.detail_code if failure else None,
+                        message=failure.message if failure else None,
                     )
-                    if is_btn:
-                        _, as_val = reopen_doc.xref_get_key(r_widget.xref, "AS")
-                        if str(as_val).lstrip("/") != expected_val:
-                            verify_fail_code = "APPEARANCE_STATE_MISMATCH"
-                            verify_fail_msg = f"Widget /AS {as_val!r} != /V {expected_val!r}"
-                            break
-
-                    b_page = blank_pages[p_num - 1]
-                    b_pix = b_page.get_pixmap(
-                        clip=r_widget.rect, dpi=self._render_dpi, alpha=False
-                    )
-                    r_pix = r_page.get_pixmap(
-                        clip=r_widget.rect, dpi=self._render_dpi, alpha=False
-                    )
-                    diff_pixels = _count_pixel_diffs(b_pix.samples, r_pix.samples)
-                    if expected_val.strip() and expected_val != "Off" and diff_pixels == 0:
-                        pixel_changed = False
-                        verify_fail_code = "RENDER_INVISIBLE"
-                        verify_fail_msg = (
-                            f"No rendered pixel difference detected for {field_plan.field_id!r}"
-                        )
-                        break
-
-                    if not is_btn and expected_val.strip():
-                        if _has_non_ascii(expected_val) and not _has_cjk_font_resource(
-                            reopen_doc, r_widget.xref
-                        ):
-                            glyph_ok = False
-                            verify_fail_code = "MISSING_CJK_FONT_RESOURCE"
-                            verify_fail_msg = (
-                                f"Widget {field_plan.field_id!r} lacks embedded Type0/CJK font"
-                            )
-                            break
-                        r = r_widget.rect
-                        clip_box = _FITZ.Rect(r.x0 - 2.0, r.y0 - 2.0, r.x1 + 2.0, r.y1 + 2.0)
-                        extracted = str(r_page.get_text("text", clip=clip_box))
-                        norm_expected = re.sub(r"\s+", "", expected_val)
-                        norm_extracted = re.sub(r"\s+", "", extracted)
-                        if norm_expected and norm_expected not in norm_extracted:
-                            # Distinguish partial clipping vs missing glyph
-                            glyph_ok = all(
-                                int(self._cjk_font.has_glyph(ord(ch))) != 0
-                                for ch in norm_expected
-                            )
-                            clipped = glyph_ok
-                            verify_fail_code = (
-                                "RENDER_CLIPPED" if clipped else "MISSING_FONT_GLYPHS"
-                            )
-                            verify_fail_msg = (
-                                f"Rendered text extraction failed in widget {field_plan.field_id!r}"
-                            )
-                            break
-
-                if verify_fail_code is not None:
-                    failed_count += 1
-                    field_results.append(
-                        self._build_field_result(
-                            field_plan,
-                            render_status=RenderStatus.FAILED,
-                            ap_present=ap_ok,
-                            glyph_coverage_ok=glyph_ok,
-                            clipped=clipped,
-                            pixel_diff_detected=pixel_changed,
-                            alert_level=AlertLevel.RED,
-                            reason=verify_fail_code,
-                        )
-                    )
-                    check_items.append(
-                        RenderCheckItem(
-                            field_id=field_plan.field_id,
-                            render_status=RenderStatus.FAILED,
-                            page=first_page,
-                            detail_code=verify_fail_code,
-                            message=verify_fail_msg,
-                        )
-                    )
+                )
+                if failure or (status == RenderStatus.BLANK and field.required):
                     errors.append(
                         ErrorItem(
                             scope=ErrorScope.FIELD,
-                            ref_id=field_plan.template_field_id or field_plan.field_id,
-                            code=ErrorCode.PDF_VERIFY_FAILED,
+                            ref_id=field.template_field_id or field.field_id,
+                            code=(
+                                ErrorCode.PDF_VERIFY_FAILED if failure
+                                else ErrorCode.FIELD_REQUIRED_MISSING
+                            ),
                             retryable=False,
-                            page=first_page,
-                        )
-                    )
-                else:
-                    verified_count += 1
-                    field_results.append(
-                        self._build_field_result(
-                            field_plan,
-                            render_status=RenderStatus.VERIFIED,
-                            ap_present=True,
-                            glyph_coverage_ok=True,
-                            clipped=False,
-                            pixel_diff_detected=True,
-                        )
-                    )
-                    check_items.append(
-                        RenderCheckItem(
-                            field_id=field_plan.field_id,
-                            render_status=RenderStatus.VERIFIED,
-                            page=first_page,
+                            page=page,
                         )
                     )
 
+            failed_count = sum(c.render_status == RenderStatus.FAILED for c in check_items)
+            blank_count = sum(c.render_status == RenderStatus.BLANK for c in check_items)
+            verified_count = len(check_items) - failed_count - blank_count
             render_check = RenderCheck(
                 page_count=blank_doc.page_count,
                 verified_count=verified_count,
@@ -731,9 +528,76 @@ class LocalPdfEngine:
                 pdf_sha256=publish_sha,
                 errors=errors,
             )
-        finally:
-            blank_doc.close()
-            reopen_doc.close()
+
+    def _verify_widgets(
+        self, blank_doc: Any, reopen_doc: Any, widgets: _Widgets, field_id: str, expected: str
+    ) -> _FieldFailure | None:
+        # Report the field's first page, as in the public render check.
+        first_page = widgets[0][0]
+
+        def fail(
+            code: str, message: str, *, ap: bool = True, pixels: bool = True,
+            glyphs: bool = True, clipped: bool = False,
+        ) -> _FieldFailure:
+            return _FieldFailure(
+                code, message, page=first_page, ap_present=ap, pixel_diff_detected=pixels,
+                glyph_coverage_ok=glyphs, clipped=clipped,
+            )
+
+        for number, page, widget in widgets:
+            actual = str(widget.field_value or "")
+            if actual != expected:
+                return fail(
+                    "VALUE_MISMATCH_ON_REOPEN",
+                    f"Reopened /V {actual!r} does not match expected {expected!r}",
+                )
+            if not _has_ap_stream(reopen_doc, widget.xref):
+                return fail(
+                    "MISSING_APPEARANCE_STREAM",
+                    f"Widget {field_id!r} has no /AP /N stream",
+                    ap=False,
+                )
+            is_btn = int(widget.field_type) in (_WIDGET_TYPE_CHECKBOX, _WIDGET_TYPE_RADIO)
+            if is_btn:
+                _, state = reopen_doc.xref_get_key(widget.xref, "AS")
+                if str(state).lstrip("/") != expected:
+                    return fail(
+                        "APPEARANCE_STATE_MISMATCH",
+                        f"Widget /AS {state!r} != /V {expected!r}",
+                    )
+
+            rect = widget.rect
+            if expected.strip() and expected != "Off":
+                before = blank_doc[number - 1].get_pixmap(
+                    clip=rect, dpi=self._render_dpi, alpha=False
+                )
+                after = page.get_pixmap(clip=rect, dpi=self._render_dpi, alpha=False)
+                if not _pixels_changed(before.samples, after.samples):
+                    return fail(
+                        "RENDER_INVISIBLE",
+                        f"No rendered pixel difference detected for {field_id!r}",
+                        pixels=False,
+                    )
+            if is_btn or not expected.strip():
+                continue
+            if _has_non_ascii(expected) and not _has_cjk_font_resource(reopen_doc, widget.xref):
+                return fail(
+                    "MISSING_CJK_FONT_RESOURCE",
+                    f"Widget {field_id!r} lacks embedded Type0/CJK font",
+                    glyphs=False,
+                )
+            box = _FITZ.Rect(rect.x0 - 2.0, rect.y0 - 2.0, rect.x1 + 2.0, rect.y1 + 2.0)
+            extracted = str(page.get_text("text", clip=box))
+            normalized = re.sub(r"\s+", "", expected)
+            if normalized not in re.sub(r"\s+", "", extracted):
+                glyphs = _check_font_glyphs(self._cjk_font, normalized)
+                return fail(
+                    "RENDER_CLIPPED" if glyphs else "MISSING_FONT_GLYPHS",
+                    f"Rendered text extraction failed in widget {field_id!r}",
+                    glyphs=glyphs,
+                    clipped=glyphs,
+                )
+        return None
 
     @staticmethod
     def _build_field_result(
