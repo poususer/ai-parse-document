@@ -34,10 +34,10 @@ type CardProps = Context & {
 
 function instruction({ field, evidence, book }: CardProps) {
   if (field.render_status === "FAILED") return "写入未通过检查，请对照成品和质检报告。";
-  if (book.queues.必填缺失.includes(field)) {
+  if (book.missing.has(field)) {
     return field.conflicts.length ? "这项必填。请先对照不同写法，再补上内容。" : "这项必填，请补齐后重新填表。";
   }
-  const warning = reviewWarning(field, book.report);
+  const warning = reviewWarning(field, book.checks);
   if (field.alert_level === "RED" && warning) return warning;
   if (evidence.caseOnly) return "不同之处在于大小写，请对照原件核实。";
   if (field.conflicts.length) return "资料里的写法不同，请核对该用哪一种。";

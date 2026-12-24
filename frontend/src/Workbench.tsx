@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ChevronDown, ClipboardCheck, Eye, ListFilter, Maximize2, PanelLeftClose, PanelLeftOpen, Search, Sparkles, Stamp } from "lucide-react";
 import { get, list, pages, type User } from "./api";
-import { applicationPaths, buildDocumentLabels, defaultItems, geometry, hasResult, pendingTask, redAlerts, reviewQueues, reviewSources, type ReviewFilter,
+import { applicationPaths, buildDocumentLabels, defaultItems, geometry, hasResult, indexReviewChecks, pendingTask, redAlerts, reviewQueues, reviewSources, type ReviewFilter,
   type Batch, type Company, type Field, type Fill, type Located, type Mapping, type Preview, type Report, type Task, type Template } from "./domain";
 import { Button, Dialog, Loading, useSelection, Stepper, safeText, statusText, useData } from "./ui";
 import { Clip, Folder, Page, Traces, useSheetViewport, ZoomControls } from "./Paper";
@@ -13,16 +13,16 @@ import { fieldName, templateName } from "./mapping";
 
 async function loadBook(task: Fill) {
   const path = "/fill-tasks/" + task.task_id;
-  const [template, maps, report, values, preview, batch] = await Promise.all([
+  const [template, maps, report, preview, batch] = await Promise.all([
     get<Template>("/templates/" + task.template_id), list<Mapping>(`/templates/${task.template_id}/fields`),
-    pages<Field, Report>(path + "/report"), list<Field>(path + "/fields"),
+    pages<Field, Report>(path + "/report"),
     task.pdf_available ? get<Preview>(path + "/preview") : null,
     task.batch_id ? get<Batch>("/batches/" + encodeURIComponent(task.batch_id)).catch(() => null) : null,
   ]);
   const batchDocs = [...(batch?.documents ?? [])];
   const knownDocIds = new Set(batchDocs.map(d => d.doc_id));
   const referencedDocIds = new Set<string>();
-  for (const entry of [...report.items, ...values]) {
+  for (const entry of report.items) {
     for (const ev of entry.evidence ?? []) referencedDocIds.add(ev.doc_id);
     for (const conf of entry.conflicts ?? []) {
       for (const cand of conf.candidates ?? []) referencedDocIds.add(cand.doc_id);
@@ -41,16 +41,28 @@ async function loadBook(task: Fill) {
   }
   const docLabels = buildDocumentLabels(batchDocs);
   const byMap = new Map(maps.map(m => [m.template_field_id, m]));
-  const byValue = new Map(values.map(v => [v.template_field_id, v]));
+  const sheets = preview?.pages ?? [];
+  const byPage = new Map(sheets.map(s => [s.page, s]));
+  const pageFields = new Map<number, Located[]>();
   const fields: Located[] = report.items.map((entry, i) => {
     const mapping = byMap.get(entry.template_field_id);
-    const sheet = preview?.pages.find(p => p.page === mapping?.page);
-    return { ...byValue.get(entry.template_field_id), ...entry, mapping,
+    const sheet = mapping && byPage.get(mapping.page);
+    return { ...entry, mapping,
       name: mapping ? fieldName(mapping, i) : "表单项 " + (i+1), page: mapping?.page ?? 1,
       pct_rect: mapping && sheet ? geometry(mapping, sheet, preview!.default_dpi) : undefined };
   });
   const queues = reviewQueues(fields, report.missing_required);
-  return { task, path, maps, template, report, fields, queues, sheets: preview?.pages ?? [], docLabels };
+  for (const field of fields) {
+    const group = pageFields.get(field.page);
+    if (group) group.push(field);
+    else pageFields.set(field.page, [field]);
+  }
+  return {
+    task, path, maps, template, report, fields, queues, sheets, docLabels, pageFields,
+    checks: indexReviewChecks(report), missing: new Set(queues.必填缺失),
+    defaults: defaultItems(fields), alerts: redAlerts(task, report, fields),
+    hasApplication: applicationPaths(maps).length > 0 || Object.keys(task.application ?? {}).length > 0,
+  };
 }
 export type Book = Awaited<ReturnType<typeof loadBook>>;
 type Props = { intake: (company?: string, template?: string) => void; user: User; choose: (id: string) => void };
@@ -89,15 +101,14 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
   const operator = user.capabilities.can_fill;
   const { book, task } = result.data ?? {};
   const company = shelf.companies.find(c => c.company_id === task?.company_id);
-  const fields = book?.fields ?? [];
   const queue = book?.queues[category] ?? [];
   const field = queue.find(item => item.field_id === positions[category]) ?? queue[0];
   const index = field ? queue.indexOf(field) : -1;
   const sheet = book?.sheets.find(p => p.page === (page || field?.page)) ?? book?.sheets[0];
   const active = field?.page === sheet?.page ? field : undefined;
   const viewport = useSheetViewport(sheet, { initialPreset: "fit-width", expanded });
-  const defaults = defaultItems(fields);
-  const alerts = book ? redAlerts(book.task, book.report, fields) : [];
+  const defaults = book?.defaults ?? [];
+  const alerts = book?.alerts ?? [];
   const evidence = field ? reviewSources(field) : undefined;
   const select = (next: Located, filter?: ReviewFilter, origin: "panel" | "paper" = "panel") => {
     const target = filter ?? (queue.includes(next) ? category : "全部字段");
@@ -170,7 +181,7 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
     return () => window.cancelAnimationFrame(raf);
   }, [field?.field_id, sheet?.page, reduced, viewport.viewportRef]);
   const upload = user.capabilities.can_upload_batch ? () => intake(task?.company_id ?? "", task?.template_id) : undefined;
-  const hasApplication = !!book && (applicationPaths(book.maps).length > 0 || Object.keys(book.task.application ?? {}).length > 0);
+  const hasApplication = book?.hasApplication;
   const open = (next: string) => {
     setPanel(null);
     choose(next);
@@ -233,7 +244,7 @@ function Volume({ intake, id, shelf, user, choose, reload }: Props & { id: strin
           <motion.div className="stack" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
             style={viewport.paperWidth ? { width: viewport.paperWidth } : undefined}>
             <Folder />
-            <Page path={book.path} sheet={sheet} fields={fields} active={active}
+            <Page path={book.path} sheet={sheet} fields={book.pageFields.get(sheet.page)} active={active}
               select={item => select(item, undefined, "paper")} dpi={viewport.dpi} />
             <Clip />
           </motion.div>

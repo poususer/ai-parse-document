@@ -170,9 +170,22 @@ export function profileEvidence(field: Pick<Field, "conflicts" | "evidence">) {
   });
 }
 
-export function reviewWarning(field: Field, report: Report) {
-  const failure = report.checks?.find(check => check.scope === "FIELD" && !check.passed &&
-    (check.ref_id === field.field_id || check.ref_id === field.template_field_id));
+export function indexReviewChecks(report: Report) {
+  const checks = report.checks ?? [];
+  const firstFailure = new Map<string, number>();
+  checks.forEach((check, i) => {
+    if (check.scope === "FIELD" && !check.passed && !firstFailure.has(check.ref_id)) {
+      firstFailure.set(check.ref_id, i);
+    }
+  });
+  return { checks, firstFailure };
+}
+
+export function reviewWarning(field: Field, report: Report | ReturnType<typeof indexReviewChecks>) {
+  const { checks, firstFailure } = "firstFailure" in report ? report : indexReviewChecks(report);
+  // Both IDs are valid. Preserve the first matching check in report order.
+  const failure = checks[Math.min(firstFailure.get(field.field_id) ?? Infinity,
+    firstFailure.get(field.template_field_id) ?? Infinity)];
   if (!failure) return "";
   switch (failure.check_name) {
     case "historical_date": return "日期未通过检查，请核对格式和日期是否晚于填表日。";

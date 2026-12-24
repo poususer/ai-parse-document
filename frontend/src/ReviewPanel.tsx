@@ -31,7 +31,7 @@ export function ReviewFilters({ queues, selected, change, catalog = false }: {
 
 export function ReviewPanel({ panel, book, field, sheet, source, records, category, alerts, defaults, operator, companyName, upload, close, open, select }: Props) {
   const { task, report, sheets, fields, queues } = book;
-  const redFields = fields.filter(f => f.alert_level === "RED");
+  const redFields = panel === "sign" ? fields.filter(f => f.alert_level === "RED") : [];
   const [confirmed, confirmIdentity] = useState(false);
   const [checked, setChecked] = useState<number[]>([]);
   const [page, setPage] = useState(sheet ? sheets.indexOf(sheet) : 0);
@@ -40,7 +40,8 @@ export function ReviewPanel({ panel, book, field, sheet, source, records, catego
   const { pending, message, run, setMessage } = useRequest();
   const dismiss = () => { if (!pending) close(); };
   if (panel === "catalog") {
-    const filtered = queues[filter].filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+    const key = query.trim().toLowerCase();
+    const filtered = key ? queues[filter].filter(item => item.name.toLowerCase().includes(key)) : queues[filter];
     return <Dialog title={`复核清单 · ${filtered.length} 项`} close={close} size="large">
       <ReviewFilters queues={queues} selected={filter} change={setFilter} catalog />
       <TextBox label="查找表单项" placeholder={"在“" + filter + "”中搜索"} value={query} change={setQuery} />
@@ -61,8 +62,8 @@ export function ReviewPanel({ panel, book, field, sheet, source, records, catego
       另有 {report.uncovered_documents.length} 份资料未覆盖。</p>
     {queues.需核对.length > 0 && <div className="notice">需核对的字段
       {queues.需核对.map(f => <Button className="line" key={f.field_id} onClick={() => select(f, "需核对")}>
-        <div>{f.name}<small>{f.render_status === "FAILED" ? "写入失败" : queues.必填缺失.includes(f) ?
-          "缺少必填资料" : reviewWarning(f, report) || formatBusinessValue(f.output_value)}</small></div>
+        <div>{f.name}<small>{f.render_status === "FAILED" ? "写入失败" : book.missing.has(f) ?
+          "缺少必填资料" : reviewWarning(f, book.checks) || formatBusinessValue(f.output_value)}</small></div>
         {f.alert_level === "RED" && <ShieldAlert className="bad" />}
       </Button>)}
     </div>}

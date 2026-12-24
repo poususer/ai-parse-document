@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, errorText } from "./src/api.ts";
-import { isBlank, reviewQueues, reviewSources, reviewWarning } from "./src/domain.ts";
+import { indexReviewChecks, isBlank, reviewQueues, reviewSources, reviewWarning } from "./src/domain.ts";
 import { actionName, allowed, reasonLabel } from "./src/audit.ts";
 import { applicationChanges, applicationPaths, buildDocumentLabels, centerBboxScroll, clampTraceAnchor, clampZoomScale, correctionTarget, grantPayload, invalidSelection, matchDocuments,
   objectQuery, previewDpi, profileEvidence, sampleNeedsReview, selectedItem, taskDestination, zoomScaleForPreset } from "./src/domain.ts";
@@ -437,4 +437,19 @@ test("centerBboxScroll centers bbox across zoom scales and clamps negative scrol
   // Top-left bbox clamps to 0
   const clamped = centerBboxScroll({ left: 100, top: 80, width: 1200, height: 1600 }, vpRect, scroll, [0.02, 0.02, 0.1, 0.08]);
   assert.deepEqual(clamped, { left: 0, top: 0 });
+});
+
+test("indexed warnings preserve first failure across both IDs and repeated checks", () => {
+  const fields = Array.from({ length: 166 }, (_, i) => ({ field_id: "f" + i, template_field_id: "t" + i }));
+  const checks = fields.flatMap((f, i) => [
+    { ref_id: f.field_id, scope: "DOCUMENT", passed: false, check_name: "historical_date" },
+    { ref_id: f.field_id, scope: "FIELD", passed: true, check_name: "historical_date" },
+    { ref_id: i % 2 ? f.field_id : f.template_field_id, scope: "FIELD", passed: false, check_name: "zip_format" },
+    { ref_id: f.field_id, scope: "FIELD", passed: false, check_name: "email_format" },
+    { ref_id: f.template_field_id, scope: "FIELD", passed: false, check_name: "email_format" },
+  ]);
+  const index = indexReviewChecks({ checks });
+  for (const f of fields) assert.equal(reviewWarning(f, index), "邮编格式有误，请核对邮编。");
+  assert.equal(reviewWarning(fields[0], indexReviewChecks({})), "");
+  assert.equal(reviewWarning(fields[0], indexReviewChecks({ checks: checks.toReversed() })), "邮箱格式有误，请核对地址。");
 });
