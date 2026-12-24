@@ -110,6 +110,6 @@ export async function runScenario2(browser, artifactsDir, contextData) {
     obs.assertNoUnexpectedErrors();
     return { verifiedBatchId: batchId, verifiedTaskId: openedTaskId };
   } finally {
-    await obs.context.close();
+    await obs.close();
   }
 }

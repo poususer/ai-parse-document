@@ -64,6 +64,9 @@ export async function createObservedPage(browser, artifactsDir, scenarioName) {
     acceptDownloads: true,
     viewport: { width: 1440, height: 960 },
   });
+  const traceFlag = process.argv.indexOf("--trace");
+  const trace = traceFlag !== -1 && process.argv[traceFlag + 1] === "on";
+  if (trace) await context.tracing.start({ screenshots: true, snapshots: true });
   const page = await context.newPage();
 
   const errors = [];
@@ -104,6 +107,13 @@ export async function createObservedPage(browser, artifactsDir, scenarioName) {
 
   return {
     context,
+    async close() {
+      try {
+        if (trace) await context.tracing.stop({ path: path.join(scenarioDir, "trace.zip") });
+      } finally {
+        await context.close();
+      }
+    },
     page,
     scenarioDir,
     downloadsDir,
@@ -260,5 +270,5 @@ export function createTempGoldAndPdfFiles(dir) {
 }
 
 export function defaultArtifactsDir() {
-  return process.env.APD_E2E_ARTIFACTS || path.join(os.tmpdir(), `apd-e2e-${Date.now()}`);
+  return process.env.APD_E2E_ARTIFACTS || path.join(os.tmpdir(), "apd-e2e-proof");
 }

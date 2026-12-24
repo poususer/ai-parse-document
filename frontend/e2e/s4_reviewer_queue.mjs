@@ -222,6 +222,6 @@ export async function runScenario4(browser, artifactsDir) {
     obs.assertNoUnexpectedErrors();
     return { datasetKey, finalSamples: 2 };
   } finally {
-    await obs.context.close();
+    await obs.close();
   }
 }

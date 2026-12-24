@@ -217,6 +217,6 @@ export async function runScenario3(browser, artifactsDir, contextData) {
     obs.assertNoUnexpectedErrors();
     return { restrictedCompany, restrictedCompanyId };
   } finally {
-    await obs.context.close();
+    await obs.close();
   }
 }

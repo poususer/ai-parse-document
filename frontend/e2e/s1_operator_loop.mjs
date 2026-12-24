@@ -337,6 +337,6 @@ export async function runScenario1(browser, artifactsDir) {
       downloadedPdf: savedPath,
     };
   } finally {
-    await obs.context.close();
+    await obs.close();
   }
 }
