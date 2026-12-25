@@ -74,20 +74,33 @@ def test_operator_permissions_and_company_isolation() -> None:
         ),
     ).allowed
 
-    # Cross-company access on comp-b is denied (masked as 404 RESOURCE_NOT_FOUND)
-    cross = authorize(
+    # Cross-company access by company-scoped operator is denied (masked as 404).
+    # Org-level OPERATOR (company_id=None without batch-only scope) covers all companies (P0-05).
+    assert authorize(
         org_op,
+        AccessContext(permission=Permission.COMPANY_DATA_READ, company_id="comp-b", now=now),
+    ).allowed
+    scoped_only = _actor(
+        "op-2",
+        grants=[RoleGrant(grant_id="g-a", role=RoleCode.OPERATOR, company_id="comp-a")],
+    )
+    cross = authorize(
+        scoped_only,
         AccessContext(permission=Permission.COMPANY_DATA_READ, company_id="comp-b", now=now),
     )
     assert not cross.allowed
     assert cross.error_code == ErrorCode.RESOURCE_NOT_FOUND
 
-    # OPERATOR cannot manage templates, run eval, resolve company, or correct profiles
+    # P0-01: OPERATOR has COMPANY_RESOLVE and PROFILE_CORRECT on authorized companies
+    for allowed_closed_loop in (Permission.COMPANY_RESOLVE, Permission.PROFILE_CORRECT):
+        assert authorize(
+            org_op, AccessContext(permission=allowed_closed_loop, company_id="comp-a", now=now)
+        ).allowed
+
+    # OPERATOR cannot manage templates, run eval, or admin roles
     for forbidden_perm in (
         Permission.TEMPLATE_MANAGE,
         Permission.EVAL_MANAGE,
-        Permission.COMPANY_RESOLVE,
-        Permission.PROFILE_CORRECT,
         Permission.ROLE_ADMIN,
     ):
         dec = authorize(
@@ -97,10 +110,6 @@ def test_operator_permissions_and_company_isolation() -> None:
         assert dec.error_code == ErrorCode.AUTH_FORBIDDEN
 
     # Company-scoped OPERATOR without org grant cannot create new companies
-    scoped_only = _actor(
-        "op-2",
-        grants=[RoleGrant(grant_id="g-a", role=RoleCode.OPERATOR, company_id="comp-a")],
-    )
     dec_create = authorize(
         scoped_only, AccessContext(permission=Permission.COMPANY_CREATE, now=now)
     )
@@ -171,8 +180,8 @@ def test_reviewer_permissions_self_review_guard_and_unbound_batch() -> None:
         ),
     ).allowed
 
-    # REVIEWER cannot trigger fill or publish templates
-    assert not authorize(
+    # P0-01: REVIEWER can trigger fill/defaults after correction, but not templates or companies.
+    assert authorize(
         reviewer,
         AccessContext(permission=Permission.FILL_TRIGGER, company_id="comp-a", now=now),
     ).allowed

@@ -388,7 +388,7 @@ def resolve_batch_company_action(
         target_company = session.execute(
             sa.select(CompanyModel)
             .where(CompanyModel.id == target_company_id)
-            .with_for_update()
+            .with_for_update(key_share=True)
         ).scalar_one_or_none()
         if target_company is None:
             raise ApdContractError(ErrorCode.RESOURCE_NOT_FOUND, "Target company not found")
@@ -398,7 +398,7 @@ def resolve_batch_company_action(
             old_company = session.execute(
                 sa.select(CompanyModel)
                 .where(CompanyModel.id == old_company_id)
-                .with_for_update()
+                .with_for_update(key_share=True)
             ).scalar_one_or_none()
             if old_company is not None and old_company.active_profile_version_id is not None:
                 active_ver = session.execute(

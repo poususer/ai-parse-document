@@ -62,9 +62,26 @@ def _parse_uuid(value: str, *, field_name: str) -> uuid.UUID:
 
 def _row_to_snapshot(row: TaskModel, *, last_event_id: int) -> TaskSnapshot:
     errors = [ErrorItem.model_validate(item) for item in (row.errors or [])]
+    snap = row.snapshot if isinstance(row.snapshot, dict) else {}
+    kind = TaskKind(row.kind)
+    company_id = str(row.company_id) if row.company_id is not None else snap.get("company_id")
+    batch_id = snap.get("batch_id")
+    template_id = snap.get("template_id")
+    if snap.get("resource_id"):
+        resource_id = snap.get("resource_id")
+    elif kind == TaskKind.FILL:
+        resource_id = str(row.id)
+    else:
+        resource_id = (
+            snap.get("doc_id")
+            or template_id
+            or snap.get("dataset_id")
+            or batch_id
+            or str(row.id)
+        )
     return TaskSnapshot(
         task_id=str(row.id),
-        kind=TaskKind(row.kind),
+        kind=kind,
         status=TaskStatus(row.status),
         stage=TaskStage(row.stage),
         completed_units=row.completed_units,
@@ -72,6 +89,11 @@ def _row_to_snapshot(row: TaskModel, *, last_event_id: int) -> TaskSnapshot:
         revision=row.revision,
         last_event_id=str(last_event_id),
         cancel_requested=row.cancel_requested,
+        company_id=str(company_id) if isinstance(company_id, str) else None,
+        batch_id=str(batch_id) if isinstance(batch_id, str) else None,
+        template_id=str(template_id) if isinstance(template_id, str) else None,
+        resource_id=str(resource_id) if resource_id is not None else None,
+        created_at=row.created_at,
         error_code=ErrorCode(row.error_code) if row.error_code else None,
         errors=errors,
     )

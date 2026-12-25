@@ -333,7 +333,12 @@ class RuntimeContainer:
                     display_name="Local Dev Operator",
                 )
                 self._ensure_org_role(session, admin_user.id, roles[RoleCode.ADMIN].id)
-                self._ensure_org_role(session, op_user.id, roles[RoleCode.OPERATOR].id)
+                self._ensure_org_role(
+                    session,
+                    op_user.id,
+                    roles[RoleCode.OPERATOR].id,
+                    permissions=["sensitive.download"],
+                )
                 self.identity_store.register(
                     self.auth_settings.dev_admin_email,
                     self.auth_settings.dev_default_password,
@@ -385,9 +390,16 @@ class RuntimeContainer:
         self._bootstrapped = True
 
     @staticmethod
-    def _ensure_org_role(session: Session, user_id: Any, role_id: Any) -> None:
+    def _ensure_org_role(
+        session: Session,
+        user_id: Any,
+        role_id: Any,
+        *,
+        permissions: list[str] | None = None,
+    ) -> None:
         import sqlalchemy as sa
 
+        desired_perms = list(permissions or [])
         existing = session.execute(
             sa.select(UserRoleModel).where(
                 UserRoleModel.user_id == user_id,
@@ -401,9 +413,14 @@ class RuntimeContainer:
                     user_id=user_id,
                     role_id=role_id,
                     company_id=None,
-                    permissions=[],
+                    permissions=desired_perms,
                 )
             )
+        elif desired_perms:
+            current = list(existing.permissions or [])
+            merged = list(dict.fromkeys([*current, *desired_perms]))
+            if merged != current:
+                existing.permissions = merged
 
     def build_model_gateway(
         self,

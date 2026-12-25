@@ -19,6 +19,7 @@ from apd.evaluation.schemas import (
     CreateParserEvalRunRequest,
     EvalSampleMetadataRequest,
     FreezeDatasetRequest,
+    PatchEvalSampleRequest,
     ReleaseSampleRequest,
 )
 
@@ -48,6 +49,36 @@ async def _read_optional_form_bytes(raw: Any) -> bytes | None:
         stripped = raw.strip()
         return stripped.encode("utf-8") if stripped else None
     return None
+
+
+async def _read_optional_form_upload(
+    raw: Any,
+) -> tuple[bytes | None, str | None, str | None]:
+    if raw is None:
+        return None, None, None
+    if isinstance(raw, UploadFile):
+        content = await raw.read()
+        return (content if content else b""), raw.filename, raw.content_type
+    if isinstance(raw, bytes):
+        return (raw if raw else b""), None, None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        return (stripped.encode("utf-8") if stripped else b""), None, "text/plain"
+    return None, None, None
+
+
+async def _extract_input_file_parts(
+    form: Any,
+) -> tuple[bytes | None, str | None, str | None, bool]:
+    raw_redacted = form.get("redacted_file")
+    if raw_redacted is not None:
+        data, filename, content_type = await _read_optional_form_upload(raw_redacted)
+        return data, filename, content_type, True
+    raw_input = form.get("input_file")
+    if raw_input is not None:
+        data, filename, content_type = await _read_optional_form_upload(raw_input)
+        return data, filename, content_type, False
+    return None, None, None, False
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +144,36 @@ def list_eval_datasets(
     )
 
 
+@evaluation_router.get("/eval/release-queue")
+def list_eval_release_queue(
+    request: Request,
+    subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
+    container: Annotated[EvaluationContainer, Depends(get_evaluation_container)],
+    dataset_id: Annotated[str | None, Query()] = None,
+    status: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
+    cursor: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query()] = 20,
+) -> JSONResponse:
+    """`GET /eval/release-queue` — list redacted_copy samples for REVIEWER release workflow."""
+    req_id = extract_request_id(request)
+    items, meta = EvaluationApiService(container).list_release_queue(
+        request_id=req_id,
+        subject=subject,
+        dataset_id=dataset_id,
+        status=status,
+        sort=sort,
+        cursor=cursor,
+        limit=limit,
+    )
+    return success_response(
+        request_id=req_id,
+        status_code=200,
+        data={"items": items},
+        meta=meta,
+    )
+
+
 @evaluation_router.post("/eval/datasets/{dataset_id}/samples")
 async def add_eval_sample(
     dataset_id: str,
@@ -121,7 +182,7 @@ async def add_eval_sample(
     container: Annotated[EvaluationContainer, Depends(get_evaluation_container)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> JSONResponse:
-    """`POST /eval/datasets/{dataset_id}/samples` — upload sample metadata, gold, and gold_pdf."""
+    """`POST /eval/datasets/{dataset_id}/samples` — upload sample metadata, file, and gold."""
     req_id = extract_request_id(request)
     form = await request.form()
     raw_meta = form.get("metadata")
@@ -157,6 +218,7 @@ async def add_eval_sample(
 
     gold_bytes = await _read_optional_form_bytes(form.get("gold"))
     gold_pdf_bytes = await _read_optional_form_bytes(form.get("gold_pdf"))
+    in_bytes, in_name, in_mt, is_redacted_upload = await _extract_input_file_parts(form)
 
     created = EvaluationApiService(container).add_sample(
         request_id=req_id,
@@ -165,6 +227,10 @@ async def add_eval_sample(
         metadata=metadata,
         gold_bytes=gold_bytes,
         gold_pdf_bytes=gold_pdf_bytes,
+        input_file_bytes=in_bytes,
+        input_filename=in_name,
+        input_media_type=in_mt,
+        redacted_file_uploaded=is_redacted_upload,
         idempotency_key=idempotency_key,
         actual_path=request.url.path,
     )
@@ -172,6 +238,163 @@ async def add_eval_sample(
         request_id=req_id,
         status_code=201,
         data=created.model_dump(mode="json"),
+    )
+
+
+@evaluation_router.patch("/eval/datasets/{dataset_id}/samples/{sample_id}")
+async def patch_eval_sample(
+    dataset_id: str,
+    sample_id: str,
+    request: Request,
+    subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
+    container: Annotated[EvaluationContainer, Depends(get_evaluation_container)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> JSONResponse:
+    """`PATCH /eval/datasets/{dataset_id}/samples/{sample_id}` — update draft sample or file."""
+    req_id = extract_request_id(request)
+    content_type = request.headers.get("content-type", "").lower()
+    gold_bytes: bytes | None = None
+    gold_pdf_bytes: bytes | None = None
+    in_bytes: bytes | None = None
+    in_name: str | None = None
+    in_mt: str | None = None
+    is_redacted_upload = False
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        meta_bytes = await _read_optional_form_bytes(form.get("metadata"))
+        if meta_bytes is not None:
+            try:
+                patch = PatchEvalSampleRequest.model_validate(
+                    json.loads(meta_bytes.decode("utf-8"))
+                )
+            except Exception as exc:
+                raise ApdContractError(
+                    ErrorCode.REQ_INVALID,
+                    f"Invalid sample patch metadata JSON: {exc}",
+                ) from exc
+        else:
+            patch = PatchEvalSampleRequest()
+        gold_bytes = await _read_optional_form_bytes(form.get("gold"))
+        gold_pdf_bytes = await _read_optional_form_bytes(form.get("gold_pdf"))
+        in_bytes, in_name, in_mt, is_redacted_upload = await _extract_input_file_parts(form)
+    else:
+        raw_body = await request.body()
+        if not raw_body:
+            raise ApdContractError(ErrorCode.REQ_INVALID, "Request body is required")
+        try:
+            patch = PatchEvalSampleRequest.model_validate(json.loads(raw_body.decode("utf-8")))
+        except Exception as exc:
+            raise ApdContractError(
+                ErrorCode.REQ_INVALID,
+                f"Invalid JSON patch payload: {exc}",
+            ) from exc
+
+    updated = EvaluationApiService(container).update_sample(
+        request_id=req_id,
+        subject=subject,
+        dataset_id=dataset_id,
+        sample_id=sample_id,
+        patch=patch,
+        gold_bytes=gold_bytes,
+        gold_pdf_bytes=gold_pdf_bytes,
+        input_file_bytes=in_bytes,
+        input_filename=in_name,
+        input_media_type=in_mt,
+        redacted_file_uploaded=is_redacted_upload,
+        idempotency_key=idempotency_key,
+        actual_path=request.url.path,
+    )
+    return success_response(
+        request_id=req_id,
+        status_code=200,
+        data=updated.model_dump(mode="json"),
+    )
+
+
+@evaluation_router.put("/eval/datasets/{dataset_id}/samples/{sample_id}")
+async def replace_eval_sample(
+    dataset_id: str,
+    sample_id: str,
+    request: Request,
+    subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
+    container: Annotated[EvaluationContainer, Depends(get_evaluation_container)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> JSONResponse:
+    """`PUT /eval/datasets/{dataset_id}/samples/{sample_id}` — replace a draft/rejected sample."""
+    req_id = extract_request_id(request)
+    form = await request.form()
+    meta_bytes = await _read_optional_form_bytes(form.get("metadata"))
+    if meta_bytes is None:
+        raise ApdContractError(
+            ErrorCode.REQ_INVALID,
+            "Multipart field 'metadata' is required",
+            errors=[
+                ErrorItem(
+                    scope=ErrorScope.REQUEST,
+                    ref_id="metadata",
+                    code=ErrorCode.REQ_INVALID,
+                    retryable=False,
+                )
+            ],
+        )
+    try:
+        metadata = EvalSampleMetadataRequest.model_validate(json.loads(meta_bytes.decode("utf-8")))
+    except Exception as exc:
+        raise ApdContractError(
+            ErrorCode.REQ_INVALID,
+            f"Invalid sample metadata JSON: {exc}",
+        ) from exc
+
+    gold_bytes = await _read_optional_form_bytes(form.get("gold"))
+    gold_pdf_bytes = await _read_optional_form_bytes(form.get("gold_pdf"))
+    in_bytes, in_name, in_mt, is_redacted_upload = await _extract_input_file_parts(form)
+
+    replaced = EvaluationApiService(container).replace_sample(
+        request_id=req_id,
+        subject=subject,
+        dataset_id=dataset_id,
+        sample_id=sample_id,
+        metadata=metadata,
+        gold_bytes=gold_bytes,
+        gold_pdf_bytes=gold_pdf_bytes,
+        input_file_bytes=in_bytes,
+        input_filename=in_name,
+        input_media_type=in_mt,
+        redacted_file_uploaded=is_redacted_upload,
+        idempotency_key=idempotency_key,
+        actual_path=request.url.path,
+    )
+    return success_response(
+        request_id=req_id,
+        status_code=200,
+        data=replaced.model_dump(mode="json"),
+    )
+
+
+@evaluation_router.delete("/eval/datasets/{dataset_id}/samples/{sample_id}")
+def delete_eval_sample(
+    dataset_id: str,
+    sample_id: str,
+    request: Request,
+    subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
+    container: Annotated[EvaluationContainer, Depends(get_evaluation_container)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> JSONResponse:
+    """`DELETE /eval/datasets/{dataset_id}/samples/{sample_id}` — remove a draft/rejected sample."""
+    req_id = extract_request_id(request)
+    deleted = EvaluationApiService(container).delete_sample(
+        request_id=req_id,
+        subject=subject,
+        dataset_id=dataset_id,
+        sample_id=sample_id,
+        idempotency_key=idempotency_key,
+        actual_path=request.url.path,
+    )
+    return success_response(
+        request_id=req_id,
+        status_code=200,
+        data=deleted.model_dump(mode="json"),
     )
 
 

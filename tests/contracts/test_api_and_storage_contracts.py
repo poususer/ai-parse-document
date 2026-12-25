@@ -27,12 +27,12 @@ from apd.contracts import (
 
 def test_route_and_sort_whitelist_counts() -> None:
     assert len(WAVE2_API_ROUTES) == 57
-    assert len(API_V1_ROUTES) == 65
+    assert len(API_V1_ROUTES) == 75
     route_keys = [(r.method, r.path) for r in API_V1_ROUTES]
-    assert len(set(route_keys)) == 65
+    assert len(set(route_keys)) == 75
 
     assert len(WAVE2_SORT_WHITELISTS) == 17
-    assert len(SORT_WHITELISTS) == 18
+    assert len(SORT_WHITELISTS) == 22
     assert ("GET", "/eval/llm-dashboard") not in [(r.method, r.path) for r in WAVE2_API_ROUTES]
     assert "/eval/llm-dashboard" not in WAVE2_SORT_WHITELISTS
 
@@ -95,7 +95,7 @@ def test_api_envelope_principal_and_object_metadata() -> None:
     assert meta.bucket == StorageBucket.CASE_INPUT
 
 
-def test_runtime_openapi_mounts_all_65_routes() -> None:
+def test_runtime_openapi_mounts_all_75_routes() -> None:
     from apd.runtime.api import create_api_app
 
     app = create_api_app(bootstrap_on_startup=False)
@@ -109,6 +109,6 @@ def test_runtime_openapi_mounts_all_65_routes() -> None:
                 if m_upper in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
                     mounted.add((m_upper, rel_path))
 
-    expected_65 = {(r.method, r.path) for r in API_V1_ROUTES}
-    assert len(expected_65) == 65
-    assert mounted == expected_65
+    expected_75 = {(r.method, r.path) for r in API_V1_ROUTES}
+    assert len(expected_75) == 75
+    assert mounted == expected_75

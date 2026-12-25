@@ -464,3 +464,41 @@ def test_single_page_ocr_failure_continues_rest_of_document() -> None:
     assert [fp.page for fp in ir.failed_pages] == [2]
     assert ir.failed_pages[0].error_code == ErrorCode.PARSE_PAGE_FAILED
     assert "100 MAIN ST" in ir.pages[1].markdown
+
+
+def test_empty_decorative_table_grid_does_not_suppress_inner_text() -> None:
+    """Drawn form boxes with no cell text must not hide inner PyMuPDF text blocks."""
+    open_pdf: Any = pymupdf.open
+    doc: Any = open_pdf()
+    try:
+        page: Any = doc.new_page(width=612, height=792)
+        # Draw a 2x2 border grid detected as an empty table if text misses tolerance
+        for x in (50, 300, 550):
+            page.draw_line((x, 80), (x, 260))
+        for y in (80, 170, 260):
+            page.draw_line((50, y), (550, y))
+        page.insert_text(
+            (70, 110),
+            "Limited Liability Company Name\nSynthetic Grid LLC",
+            fontsize=11,
+        )
+        page.insert_text((70, 205), "Agent Name\nJONES SYNTHETIC", fontsize=11)
+        pdf_bytes = doc.tobytes()
+    finally:
+        doc.close()
+
+    store = InMemoryObjectStore()
+    ref = _make_ref(
+        pdf_bytes,
+        media_type="application/pdf",
+        doc_id="doc-empty-grid",
+        object_id="obj-empty-grid",
+    )
+    store.put_verified(ref, pdf_bytes)
+    ir = LocalParserAdapter(store).parse(
+        ParseRequest(doc_id="doc-empty-grid", source_ref=ref, parser_version="local-cpu@1")
+    )
+    ir_page = ir.pages[0]
+    assert "Synthetic Grid LLC" in ir_page.markdown
+    assert "JONES SYNTHETIC" in ir_page.markdown
+    assert all(any(c.text.strip() for c in tbl.cells) for tbl in ir_page.tables)

@@ -12,6 +12,7 @@ from pydantic import Field
 from sqlalchemy.orm import Session, sessionmaker
 
 from apd.contracts import (
+    DYNAMIC_FIELD_PREFIXES,
     VISUAL_EVIDENCE_CATEGORIES,
     AlertLevel,
     ApdContractError,
@@ -23,6 +24,7 @@ from apd.contracts import (
     ContractModel,
     ErrorCode,
     EvidenceRef,
+    FieldProvenance,
     FieldScope,
     MatchMethod,
     OpaqueId,
@@ -65,6 +67,7 @@ from apd.storage.models import (
     ParseArtifactModel,
 )
 from apd.storage.repositories import AuditLogRepository
+from apd.templates.schemas import is_known_canonical_path
 
 _CORRECTABLE_STATUSES: frozenset[ConfirmationStatus] = frozenset(
     {
@@ -80,6 +83,7 @@ class ProfileCorrectionRequest(ContractModel):
 
     base_profile_version_id: OpaqueId
     field_path: str | None = None
+    standard_path: str | None = None
     profile_field_id: OpaqueId | None = None
     new_value: Any
     reason: str = Field(min_length=1)
@@ -170,7 +174,7 @@ def _verify_correction_evidence(
     evidence: list[EvidenceRef],
     base_profile: BaseProfile,
     ir_loader: IRLoader,
-) -> None:
+) -> list[EvidenceRef]:
     if not evidence:
         raise ApdContractError(
             ErrorCode.FIELD_EVIDENCE_INVALID,
@@ -179,6 +183,7 @@ def _verify_correction_evidence(
 
     doc_refs_by_id = {d.doc_id: d for d in base_profile.document_refs}
     ir_cache: dict[str, ParseIR] = {}
+    enriched: list[EvidenceRef] = []
 
     for ev in evidence:
         if ev.evidence_snippet and scan_credentials(ev.evidence_snippet).has_credentials:
@@ -251,6 +256,15 @@ def _verify_correction_evidence(
                     ErrorCode.FIELD_EVIDENCE_INVALID,
                     f"Evidence snippet not found in IR page {ev.page} of {ev.doc_id}",
                 )
+        enriched.append(
+            ev.model_copy(
+                update={
+                    "artifact_id": ev.artifact_id or doc_ref.artifact_id,
+                    "match_method": ev.match_method or MatchMethod.EXACT,
+                }
+            )
+        )
+    return enriched
 
 
 class ProfileCorrectionService:
@@ -299,84 +313,138 @@ class ProfileCorrectionService:
                 "Credential pattern forbidden in correction reason",
             )
 
+        if (
+            request.field_path is not None
+            and request.standard_path is not None
+            and request.field_path != request.standard_path
+        ):
+            raise ApdContractError(
+                ErrorCode.REQ_INVALID,
+                "field_path and standard_path must match when both are provided",
+            )
+        requested_path = request.standard_path or request.field_path
+
         target_field: ProfileField | None = None
         for f in base_profile.fields:
             if request.profile_field_id and f.profile_field_id == request.profile_field_id:
                 target_field = f
                 break
-            if request.field_path and f.field_path == request.field_path:
+            if requested_path and f.field_path == requested_path:
                 target_field = f
                 break
 
         if target_field is None:
-            raise ApdContractError(
-                ErrorCode.RESOURCE_NOT_FOUND,
-                "Target profile field not found in base_profile",
+            if request.profile_field_id is not None or requested_path is None:
+                raise ApdContractError(
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Target profile field not found in base_profile",
+                )
+            if requested_path.startswith(DYNAMIC_FIELD_PREFIXES) or not is_known_canonical_path(
+                requested_path, schema_version=base_profile.schema_version
+            ):
+                raise ApdContractError(
+                    ErrorCode.REQ_INVALID,
+                    f"Unsupported or dynamic standard_path for profile correction: "
+                    f"{requested_path!r}",
+                )
+            verified_evidence = _verify_correction_evidence(
+                evidence=request.evidence,
+                base_profile=base_profile,
+                ir_loader=self._ir_loader,
             )
-
-        is_correctable = (
-            target_field.confirmation_status in _CORRECTABLE_STATUSES
-            or target_field.alert_level in {AlertLevel.YELLOW, AlertLevel.RED}
-        )
-        if not is_correctable:
-            raise ApdContractError(
-                ErrorCode.TASK_STATE_CONFLICT,
-                f"Field {target_field.field_path} is {target_field.confirmation_status.value} "
-                f"with alert {target_field.alert_level.value}; only exceptions can be corrected",
-            )
-
-        _verify_correction_evidence(
-            evidence=request.evidence,
-            base_profile=base_profile,
-            ir_loader=self._ir_loader,
-        )
-        normalized_new = _normalize_corrected_value(target_field.field_path, request.new_value)
-
-        # Preserve conflict trail and append HUMAN resolution decision if field had conflicts
-        updated_conflicts = list(target_field.conflicts)
-        if updated_conflicts:
-            last_conflict = updated_conflicts[-1]
-            updated_conflicts[-1] = ConflictRecord(
-                field_path=last_conflict.field_path,
-                decision=ConflictDecision.HUMAN,
+            normalized_new = _normalize_corrected_value(requested_path, request.new_value)
+            target_path = requested_path
+            old_value: Any | None = None
+            updated_conflicts: list[ConflictRecord] = []
+            corrected_field = ProfileField(
+                profile_field_id=None,
+                field_path=target_path,
+                person_id=None,
+                raw_value=request.new_value,
+                normalized_value=normalized_new,
+                value_source_tier=ValueSourceTier.DOCUMENT_EXTRACTED,
+                confidence_score=0.95,
+                alert_level=AlertLevel.GREEN,
+                confirmation_status=ConfirmationStatus.HUMAN_CONFIRMED,
+                evidence=verified_evidence,
+                provenance=FieldProvenance(
+                    normalization_trace=[f"human_supplemented:{target_path}"]
+                ),
+                conflicts=[],
                 reason=request.reason,
-                selected_value=str(normalized_new),
-                candidates=last_conflict.candidates,
             )
-            new_alert = AlertLevel.YELLOW
+            pre_rule_fields = [*base_profile.fields, corrected_field]
         else:
-            new_alert = AlertLevel.GREEN
+            is_correctable = (
+                target_field.confirmation_status in _CORRECTABLE_STATUSES
+                or target_field.alert_level in {AlertLevel.YELLOW, AlertLevel.RED}
+            )
+            if not is_correctable:
+                raise ApdContractError(
+                    ErrorCode.TASK_STATE_CONFLICT,
+                    f"Field {target_field.field_path} is "
+                    f"{target_field.confirmation_status.value} with alert "
+                    f"{target_field.alert_level.value}; only exceptions can be corrected",
+                )
 
-        # Human correction NEVER inflates confidence score automatically (AI §4.3)
-        corrected_field = ProfileField(
-            profile_field_id=target_field.profile_field_id,
-            field_path=target_field.field_path,
-            person_id=target_field.person_id,
-            raw_value=request.new_value,
-            normalized_value=normalized_new,
-            value_source_tier=ValueSourceTier.DOCUMENT_EXTRACTED,
-            confidence_score=target_field.confidence_score,
-            alert_level=new_alert,
-            confirmation_status=ConfirmationStatus.HUMAN_CONFIRMED,
-            evidence=list(request.evidence),
-            provenance=target_field.provenance.model_copy(
-                update={
-                    "normalization_trace": [
-                        *target_field.provenance.normalization_trace,
-                        f"human_corrected:{target_field.field_path}",
-                    ]
-                }
-            ),
-            conflicts=updated_conflicts,
-            reason=request.reason,
-        )
+            verified_evidence = _verify_correction_evidence(
+                evidence=request.evidence,
+                base_profile=base_profile,
+                ir_loader=self._ir_loader,
+            )
+            normalized_new = _normalize_corrected_value(target_field.field_path, request.new_value)
+            target_path = target_field.field_path
+            old_value = target_field.normalized_value
 
-        # Replace target field in immutable copy of static fields, then recompute dependent rules
+            # Preserve conflict trail and append HUMAN resolution decision if field had conflicts
+            updated_conflicts = list(target_field.conflicts)
+            if updated_conflicts:
+                last_conflict = updated_conflicts[-1]
+                updated_conflicts[-1] = ConflictRecord(
+                    field_path=last_conflict.field_path,
+                    decision=ConflictDecision.HUMAN,
+                    reason=request.reason,
+                    selected_value=str(normalized_new),
+                    candidates=last_conflict.candidates,
+                )
+                new_alert = AlertLevel.YELLOW
+            else:
+                new_alert = AlertLevel.GREEN
+
+            # Human correction preserves non-zero confidence scores (MISSING fields get 0.95)
+            corrected_score = (
+                0.95
+                if target_field.confirmation_status == ConfirmationStatus.MISSING
+                else target_field.confidence_score
+            )
+            corrected_field = ProfileField(
+                profile_field_id=target_field.profile_field_id,
+                field_path=target_path,
+                person_id=target_field.person_id,
+                raw_value=request.new_value,
+                normalized_value=normalized_new,
+                value_source_tier=ValueSourceTier.DOCUMENT_EXTRACTED,
+                confidence_score=corrected_score,
+                alert_level=new_alert,
+                confirmation_status=ConfirmationStatus.HUMAN_CONFIRMED,
+                evidence=verified_evidence,
+                provenance=target_field.provenance.model_copy(
+                    update={
+                        "normalization_trace": [
+                            *target_field.provenance.normalization_trace,
+                            f"human_corrected:{target_path}",
+                        ]
+                    }
+                ),
+                conflicts=updated_conflicts,
+                reason=request.reason,
+            )
+            pre_rule_fields = [
+                corrected_field if f.field_path == target_path else f
+                for f in base_profile.fields
+            ]
+
         old_by_path = {f.field_path: f for f in base_profile.fields}
-        pre_rule_fields = [
-            corrected_field if f.field_path == target_field.field_path else f
-            for f in base_profile.fields
-        ]
         rule_out = apply_static_rules(
             extracted_fields=pre_rule_fields,
             as_of_date=base_profile.as_of_date,
@@ -407,7 +475,7 @@ class ProfileCorrectionService:
         # Update top-level conflicts cleanly
         new_conflicts: list[ConflictRecord] = []
         for c in base_profile.conflicts:
-            if c.field_path == target_field.field_path and updated_conflicts:
+            if c.field_path == target_path and updated_conflicts:
                 new_conflicts.append(updated_conflicts[-1])
             elif c.field_path not in rule_out.replaced_paths:
                 new_conflicts.append(c)
@@ -419,7 +487,7 @@ class ProfileCorrectionService:
         digest_src = json.dumps(
             {
                 "parent_id": base_profile.profile_version_id,
-                "field_path": target_field.field_path,
+                "field_path": target_path,
                 "normalized_new": normalized_new,
                 "reason": request.reason,
                 "rule_version": rules.rule_version,
@@ -452,7 +520,8 @@ class ProfileCorrectionService:
             self._persist_correction_tx(
                 base_profile=base_profile,
                 new_profile=new_profile,
-                target_field=target_field,
+                target_path=target_path,
+                old_value=old_value,
                 corrected_field=corrected_field,
                 request=request,
                 actor=actor,
@@ -465,7 +534,7 @@ class ProfileCorrectionService:
             old_profile_version_id=base_profile.profile_version_id,
             new_profile=new_profile,
             changed_paths=changed_paths,
-            old_value=target_field.normalized_value,
+            old_value=old_value,
             new_value=normalized_new,
         )
 
@@ -474,7 +543,8 @@ class ProfileCorrectionService:
         *,
         base_profile: BaseProfile,
         new_profile: BaseProfile,
-        target_field: ProfileField,
+        target_path: str,
+        old_value: Any | None,
         corrected_field: ProfileField,
         request: ProfileCorrectionRequest,
         actor: ActorPrincipal | None,
@@ -492,7 +562,7 @@ class ProfileCorrectionService:
             company_row = session.execute(
                 sa.select(CompanyModel)
                 .where(CompanyModel.id == company_uuid)
-                .with_for_update()
+                .with_for_update(key_share=True)
             ).scalar_one_or_none()
             if company_row is None:
                 return
@@ -531,9 +601,10 @@ class ProfileCorrectionService:
             old_target_row = session.execute(
                 sa.select(CompanyProfileFieldModel).where(
                     CompanyProfileFieldModel.profile_version_id == parent_uuid,
-                    CompanyProfileFieldModel.field_path == target_field.field_path,
+                    CompanyProfileFieldModel.field_path == target_path,
                 )
             ).scalar_one_or_none()
+            new_target_row: CompanyProfileFieldModel | None = None
 
             for f in new_profile.fields:
                 defn = session.execute(
@@ -569,6 +640,8 @@ class ProfileCorrectionService:
                 )
                 session.add(field_row)
                 session.flush()
+                if f.field_path == target_path:
+                    new_target_row = field_row
 
                 for ev in f.evidence:
                     if ev.artifact_id is None:
@@ -596,12 +669,13 @@ class ProfileCorrectionService:
                         )
                     )
 
-            if old_target_row is not None:
+            corr_field_row = old_target_row or new_target_row
+            if corr_field_row is not None:
                 session.add(
                     HumanCorrectionModel(
                         actor_id=actor_uuid,
-                        profile_field_id=old_target_row.id,
-                        old_value=target_field.normalized_value,
+                        profile_field_id=corr_field_row.id,
+                        old_value=old_value,
                         new_value=corrected_field.normalized_value,
                         evidence=[ev.model_dump(mode="json") for ev in request.evidence],
                         reason=request.reason,
@@ -626,7 +700,7 @@ class ProfileCorrectionService:
                 context={
                     "old_version_id": base_profile.profile_version_id,
                     "new_version_no": new_profile.version_no,
-                    "field_path": target_field.field_path,
+                    "field_path": target_path,
                 },
             )
 

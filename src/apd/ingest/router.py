@@ -12,14 +12,17 @@ from fastapi.responses import JSONResponse
 from apd.contracts import (
     ApdContractError,
     ApiEnvelope,
+    BatchStatus,
     ErrorCode,
     ErrorItem,
     ErrorScope,
     PaginatedItems,
+    SensitivityLevel,
 )
 from apd.ingest.schemas import (
     BatchCreatedData,
     BatchDetailData,
+    BatchListItem,
     CompanyCreatedData,
     CompanyListItem,
     CompleteDocumentData,
@@ -202,6 +205,46 @@ def create_ingest_router(
             code="OK",
             message="成功",
             result=res,
+        )
+
+    @router.get("/batches")
+    def get_batches(
+        request: Request,
+        actor: actor_dep,
+        service: service_dep,
+        company_id: Annotated[str | None, Query()] = None,
+        status: Annotated[BatchStatus | None, Query()] = None,
+        sensitivity_level: Annotated[SensitivityLevel | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        cursor: Annotated[str | None, Query()] = None,
+        sort: Annotated[str | None, Query()] = None,
+        created_from: Annotated[datetime | None, Query()] = None,
+        created_to: Annotated[datetime | None, Query()] = None,
+    ) -> JSONResponse:
+        req_id = _resolve_request_id(request)
+        items, meta = service.list_batches(
+            actor,
+            company_id=company_id,
+            status=status,
+            sensitivity_level=sensitivity_level,
+            limit=limit,
+            cursor=cursor,
+            sort=sort,
+            created_from=created_from,
+            created_to=created_to,
+        )
+        envelope = ApiEnvelope[PaginatedItems[BatchListItem]](
+            request_id=req_id,
+            code="OK",
+            message="成功",
+            data=PaginatedItems[BatchListItem](items=items),
+            errors=[],
+            meta=meta.model_dump(mode="json"),
+        )
+        return JSONResponse(
+            status_code=200,
+            content=envelope.model_dump(mode="json"),
+            headers={"X-Request-ID": req_id, "Cache-Control": "no-store"},
         )
 
     @router.get("/batches/{batch_id}")

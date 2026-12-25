@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -131,6 +132,11 @@ class TaskSnapshot(ContractModel):
     cancel_requested: bool = False
     error_code: ErrorCode | None = None
     errors: list[ErrorItem] = Field(default_factory=list)
+    company_id: OpaqueId | None = None
+    batch_id: OpaqueId | None = None
+    template_id: OpaqueId | None = None
+    resource_id: OpaqueId | None = None
+    created_at: datetime | None = None
 
     @model_validator(mode="after")
     def _validate_stage_for_kind(self) -> TaskSnapshot:

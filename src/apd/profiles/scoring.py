@@ -14,7 +14,6 @@ from apd.contracts import (
     ConflictRecord,
     DocumentCategory,
     DocumentRef,
-    EvidenceRef,
     FieldProvenance,
     MaskingMode,
     MatchMethod,
@@ -28,7 +27,11 @@ from apd.contracts import (
     ValueSourceTier,
 )
 from apd.profiles.calibration import ConfidenceCalibrator
-from apd.profiles.extractor import ExtractedCandidate
+from apd.profiles.extractor import (
+    ExtractedCandidate,
+    deduplicate_evidence_refs,
+    evidence_snippet_priority_key,
+)
 from apd.profiles.normalizer import is_city_spelling_typo
 
 _AUTHORITY_SCORES: dict[AuthorityLevel | None, float] = {
@@ -260,28 +263,37 @@ def _compute_group_score(
 
 
 def _build_conflict_candidates(groups: list[_ValueGroup]) -> list[ConflictCandidate]:
-    seen: set[tuple[str, int, str | None, str]] = set()
+    index_by_key: dict[tuple[str, int, str | None, str], int] = {}
     conflict_cands: list[ConflictCandidate] = []
-    idx = 0
     for grp in groups:
         for cand in grp.candidates:
             key = (cand.doc_id, cand.page, cand.evidence.element_id, cand.normalized_value)
-            if key in seen:
-                continue
-            seen.add(key)
-            idx += 1
-            conflict_cands.append(
-                ConflictCandidate(
-                    candidate_id=f"cand-{idx}",
-                    normalized_value=cand.normalized_value,
-                    raw_value=cand.raw_value,
-                    authority_level=cand.authority_level,
-                    doc_id=cand.doc_id,
-                    page=cand.page,
-                    element_id=cand.evidence.element_id,
-                    evidence_snippet=cand.evidence.evidence_snippet,
+            existing_idx = index_by_key.get(key)
+            if existing_idx is None:
+                index_by_key[key] = len(conflict_cands)
+                conflict_cands.append(
+                    ConflictCandidate(
+                        candidate_id=f"cand-{len(conflict_cands) + 1}",
+                        normalized_value=cand.normalized_value,
+                        raw_value=cand.raw_value,
+                        authority_level=cand.authority_level,
+                        doc_id=cand.doc_id,
+                        page=cand.page,
+                        element_id=cand.evidence.element_id,
+                        evidence_snippet=cand.evidence.evidence_snippet,
+                    )
                 )
-            )
+            else:
+                prev = conflict_cands[existing_idx]
+                if evidence_snippet_priority_key(
+                    cand.evidence.evidence_snippet
+                ) < evidence_snippet_priority_key(prev.evidence_snippet):
+                    conflict_cands[existing_idx] = prev.model_copy(
+                        update={
+                            "raw_value": cand.raw_value,
+                            "evidence_snippet": cand.evidence.evidence_snippet,
+                        }
+                    )
     return conflict_cands
 
 
@@ -507,8 +519,6 @@ def fuse_and_arbitrate(
             all_conflicts.append(conflict_rec)
 
         # Deduplicate evidence refs for the selected group
-        seen_ev: set[tuple[str, int, str | None, str | None]] = set()
-        evidences: list[EvidenceRef] = []
         if calibrator is not None:
             cal_res = calibrator.calibrate(
                 selected_group.confidence_score,
@@ -520,11 +530,8 @@ def fuse_and_arbitrate(
         else:
             effective_score = selected_group.confidence_score
             trace_items = ["uncalibrated_raw_score"]
+        evidences = deduplicate_evidence_refs(c.evidence for c in selected_group.candidates)
         for c in selected_group.candidates:
-            ev_key = (c.doc_id, c.page, c.evidence.element_id, c.evidence.evidence_snippet)
-            if ev_key not in seen_ev:
-                seen_ev.add(ev_key)
-                evidences.append(c.evidence)
             for t in c.normalization_trace:
                 if t not in trace_items:
                     trace_items.append(t)

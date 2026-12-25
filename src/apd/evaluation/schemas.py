@@ -6,7 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from apd.contracts import (
     ContractModel,
@@ -89,24 +89,29 @@ class EvalDatasetSummary(ContractModel):
 
 
 class EvalSampleMetadataRequest(ContractModel):
-    """JSON `metadata` part of `POST /eval/datasets/{dataset_id}/samples`."""
+    """JSON `metadata` part of `POST` / `PUT /eval/datasets/{dataset_id}/samples`."""
 
     sample_ref: OpaqueId
     batch_id: OpaqueId | None = None
     input_object_id: OpaqueId | None = None
     template_id: OpaqueId | None = None
     split: EvalSplit = EvalSplit.HOLDOUT
+    redacted_copy: bool | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
 
-    @model_validator(mode="after")
-    def _require_input_source(self) -> EvalSampleMetadataRequest:
-        if self.batch_id is None and self.input_object_id is None:
-            raise ValueError("Sample metadata must specify batch_id or input_object_id")
-        return self
+
+class PatchEvalSampleRequest(ContractModel):
+    """JSON `PATCH /eval/datasets/{dataset_id}/samples/{sample_id}` or `metadata` update."""
+
+    sample_ref: OpaqueId | None = None
+    template_id: OpaqueId | None = None
+    split: EvalSplit | None = None
+    redacted_copy: bool | None = None
+    tags: dict[str, Any] | None = None
 
 
 class EvalSampleCreatedData(ContractModel):
-    """`POST /eval/datasets/{dataset_id}/samples` response payload."""
+    """`POST` / `PUT` / `PATCH /eval/datasets/{dataset_id}/samples` response payload."""
 
     sample_id: OpaqueId
     sample_ref: OpaqueId
@@ -114,6 +119,8 @@ class EvalSampleCreatedData(ContractModel):
     sensitivity_level: SensitivityLevel
     has_gold: bool
     has_gold_pdf: bool = False
+    redacted_copy: bool = False
+    release_status: str = "NOT_REQUIRED"
 
 
 class EvalSampleListItem(ContractModel):
@@ -128,8 +135,46 @@ class EvalSampleListItem(ContractModel):
     release_audit_id: OpaqueId | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
     has_gold: bool
+    has_gold_pdf: bool = False
+    redacted_copy: bool = False
+    release_decision: str | None = None
+    release_status: str = "NOT_REQUIRED"
     sample_hash: Sha256Hex
     created_at: datetime
+
+
+class EvalReleaseQueueItem(ContractModel):
+    """Desensitized sample item returned by `GET /eval/release-queue`."""
+
+    dataset_id: OpaqueId
+    dataset_key: OpaqueId
+    dataset_version_no: int = Field(ge=1)
+    dataset_status: EvalDatasetStatus
+    sample_id: OpaqueId
+    sample_ref: OpaqueId
+    sensitivity_level: SensitivityLevel
+    split: EvalSplit
+    template_id: OpaqueId | None = None
+    batch_id: OpaqueId | None = None
+    release_audit_id: OpaqueId | None = None
+    tags: dict[str, Any] = Field(default_factory=dict)
+    has_gold: bool
+    has_gold_pdf: bool = False
+    redacted_copy: bool = True
+    release_decision: str | None = None
+    release_status: str = "PENDING"
+    can_review: bool = False
+    sample_hash: Sha256Hex
+    created_at: datetime
+
+
+class DeleteEvalSampleData(ContractModel):
+    """`DELETE /eval/datasets/{dataset_id}/samples/{sample_id}` response payload."""
+
+    deleted: bool = True
+    sample_id: OpaqueId
+    dataset_id: OpaqueId
+    previous_release_decision: str | None = None
 
 
 class ReleaseSampleRequest(ContractModel):

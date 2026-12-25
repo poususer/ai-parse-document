@@ -407,8 +407,8 @@ def test_quality_gate_precedence_cutover_approval_and_rollback(
 
 
 def test_route_58_llm_dashboard_and_sort_whitelist_18() -> None:
-    assert len(API_V1_ROUTES) == 65
-    assert len(SORT_WHITELISTS) == 18
+    assert len(API_V1_ROUTES) == 75
+    assert len(SORT_WHITELISTS) == 22
     spec = SORT_WHITELISTS["/eval/llm-dashboard"]
     assert spec.wave == 3
     assert spec.allowed_fields == ("created_at", "combination_key", "total_score")

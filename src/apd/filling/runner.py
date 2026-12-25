@@ -1217,7 +1217,7 @@ class FillTaskRunner:
             company = session.execute(
                 sa.select(CompanyModel)
                 .where(CompanyModel.id == resolved_company_uuid)
-                .with_for_update()
+                .with_for_update(key_share=True)
             ).scalar_one()
             fill_row = session.get(FillTaskModel, task_uuid)
             assert fill_row is not None

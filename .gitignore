@@ -19,3 +19,12 @@ build/
 .ruff_cache/
 .coverage
 htmlcov/
+
+# Frontend (Vite + React)
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Playwright evidence (local only)
+apd-e2e-proof/
+trace.zip

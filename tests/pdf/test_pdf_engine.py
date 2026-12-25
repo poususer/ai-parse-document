@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import random
 from datetime import date
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from apd.contracts import (
     ValueSourceTier,
 )
 from apd.pdf import LocalPdfEngine, derive_fill_task_status
+from apd.pdf.engine import _pixels_changed
 from apd.templates import InMemoryObjectStore, LocalTemplateRegistry
 from tests.conftest import BLANK_TEMPLATE_SHA256, compute_sha256_file
 
@@ -423,3 +425,20 @@ def test_render_rejects_invisible_zero_pixel_diff_field() -> None:
     assert res.field_results[0].pixel_diff_detected is False
     assert res.pdf_bytes is None
     assert any(e.code == ErrorCode.PDF_VERIFY_FAILED for e in res.errors)
+
+def test_pixel_visibility_matches_rgb_threshold() -> None:
+    rng = random.Random(166)
+    assert _pixels_changed(b"", bytes(3))
+    for pixels in (0, 1, 31, 1024):
+        for _ in range(100):
+            before = rng.randbytes(pixels * 3)
+            after = bytearray(before)
+            if pixels:
+                index = rng.randrange(len(after))
+                delta = rng.choice((-11, -10, 0, 10, 11))
+                after[index] = min(255, max(0, after[index] + delta))
+            expected = any(
+                max(abs(before[i + c] - after[i + c]) for c in range(3)) > 10
+                for i in range(0, len(before), 3)
+            )
+            assert _pixels_changed(before, bytes(after)) == expected

@@ -110,10 +110,11 @@ class BatchCreatedData(ContractModel):
 
 
 class BatchDocumentDetailItem(ContractModel):
-    """Per-document status returned by `GET /batches/{batch_id}`."""
+    """Per-document status returned by `GET /batches` and `GET /batches/{batch_id}`."""
 
     doc_id: OpaqueId
     client_ref: OpaqueId
+    filename: str | None = None
     media_type: MediaType
     size_bytes: int = Field(ge=1)
     part_count: int = Field(ge=1)
@@ -127,11 +128,37 @@ class BatchDetailData(ContractModel):
 
     batch_id: OpaqueId
     company_id: OpaqueId | None = None
+    uploaded_by: OpaqueId | None = None
+    part_size_bytes: int | None = None
     binding_revision: int = Field(ge=0)
     resolution: BatchResolutionView
     sensitivity_level: SensitivityLevel
     status: BatchStatus
+    created_at: datetime | None = None
+    sealed_at: datetime | None = None
+    expires_at: datetime | None = None
     documents: list[BatchDocumentDetailItem]
+
+
+class BatchListItem(ContractModel):
+    """Single item in `GET /batches` supporting resumable uploads."""
+
+    batch_id: OpaqueId
+    company_id: OpaqueId | None = None
+    uploaded_by: OpaqueId
+    part_size_bytes: int = Field(ge=1)
+    binding_revision: int = Field(ge=0)
+    resolution: BatchResolutionView
+    sensitivity_level: SensitivityLevel
+    status: BatchStatus
+    document_count: int = Field(ge=0)
+    ready_document_count: int = Field(ge=0)
+    uploaded_parts_count: int = Field(ge=0)
+    total_parts_count: int = Field(ge=0)
+    created_at: datetime
+    sealed_at: datetime | None = None
+    expires_at: datetime
+    documents: list[BatchDocumentDetailItem] = Field(default_factory=list)
 
 
 class ResolveCompanyRequest(ContractModel):

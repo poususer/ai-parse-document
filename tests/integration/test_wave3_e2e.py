@@ -206,15 +206,15 @@ def test_wave3_58_routes_18_sort_whitelists_and_llm_dashboard_e2e(
                 if m_upper in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
                     mounted_routes.add((m_upper, rel_path))
 
-    expected_65 = {(r.method, r.path) for r in API_V1_ROUTES}
+    expected_75 = {(r.method, r.path) for r in API_V1_ROUTES}
     expected_57 = {(r.method, r.path) for r in WAVE2_API_ROUTES}
-    assert len(expected_65) == 65
+    assert len(expected_75) == 75
     assert len(expected_57) == 57
     assert expected_57.issubset(mounted_routes)
-    assert mounted_routes == expected_65
+    assert mounted_routes == expected_75
     assert ("GET", "/eval/llm-dashboard") in mounted_routes
 
-    assert len(SORT_WHITELISTS) == 18
+    assert len(SORT_WHITELISTS) == 22
     assert len(WAVE2_SORT_WHITELISTS) == 17
     assert SORT_WHITELISTS["/eval/llm-dashboard"].tie_breaker_keys == (
         "task_id",

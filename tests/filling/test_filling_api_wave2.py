@@ -588,6 +588,31 @@ def test_end_to_end_12_routes_reuse_isolation_defaults_red_alerts_and_correction
     assert f1_by_id["a001"]["output_value"] == "New"
     assert f1_by_id["f009"]["value_source_tier"] == ValueSourceTier.ABSTAIN_NULL.value
 
+    # Workbench reads the report alone. It must be a lossless superset across
+    # page boundaries, including a descending sort with many equal primary keys.
+    report_rows = []
+    report_cursor = None
+    for _ in range(3):
+        params = {"sort": "-render_status", "limit": "70"}
+        if report_cursor:
+            params["cursor"] = report_cursor
+        response = client.get(
+            f"/api/v1/fill-tasks/{fill_task_1}/report", params=params, headers=op_hdr
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        report_rows.extend(payload["data"]["items"])
+        report_cursor = payload["meta"]["next_cursor"]
+        assert payload["meta"]["has_more"] == bool(report_cursor)
+    assert report_cursor is None
+    assert len(report_rows) == len({r["field_id"] for r in report_rows}) == 166
+    statuses = [r["render_status"] for r in report_rows]
+    assert statuses == sorted(statuses, reverse=True)
+    for row in report_rows:
+        assert "evidence" in row and "pending_action" in row
+        expected = f1_by_id[row["field_id"]]
+        assert {key: row[key] for key in expected} == expected
+
     # Report summary unaffected by pagination/exceptions_only
     r_rep1 = client.get(
         f"/api/v1/fill-tasks/{fill_task_1}/report?exceptions_only=true&limit=3",
@@ -792,7 +817,8 @@ def test_end_to_end_12_routes_reuse_isolation_defaults_red_alerts_and_correction
     assert r_page.json()["data"]["page"] == 1
     assert len(r_page.json()["data"]["elements"]) > 0
 
-    # 9. POST /companies/{id}/corrections: OPERATOR 403, 428, 412, REVIEWER 201
+    # 9. POST /companies/{id}/corrections: ADMIN 403, 428, 412, OPERATOR/REVIEWER 201 (P0-01)
+    admin_hdr: dict[str, str] = filling_harness["admin_headers"]
     rev_hdr: dict[str, str] = filling_harness["rev_headers"]
     corr_payload = {
         "base_profile_version_id": pv1_id,
@@ -810,7 +836,7 @@ def test_end_to_end_12_routes_reuse_isolation_defaults_red_alerts_and_correction
     assert (
         client.post(
             f"/api/v1/companies/{company_id}/corrections",
-            headers={**op_hdr, "If-Match": co_etag, "Idempotency-Key": str(uuid.uuid4())},
+            headers={**admin_hdr, "If-Match": co_etag, "Idempotency-Key": str(uuid.uuid4())},
             json=corr_payload,
         ).status_code
         == 403
@@ -834,7 +860,7 @@ def test_end_to_end_12_routes_reuse_isolation_defaults_red_alerts_and_correction
 
     r_corr = client.post(
         f"/api/v1/companies/{company_id}/corrections",
-        headers={**rev_hdr, "If-Match": co_etag, "Idempotency-Key": str(uuid.uuid4())},
+        headers={**op_hdr, "If-Match": co_etag, "Idempotency-Key": str(uuid.uuid4())},
         json=corr_payload,
     )
     assert r_corr.status_code == 201

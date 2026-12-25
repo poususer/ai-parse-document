@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
@@ -45,9 +45,12 @@ from apd.storage import PostgresTaskStore, RedisCoordinationStore, session_scope
 from apd.storage.models import (
     DocumentModel,
     FillTaskModel,
+    LlmEvalRunModel,
     ParseJobModel,
+    ParserEvalRunModel,
     TaskEventModel,
     TaskModel,
+    TemplateImportModel,
     UploadBatchModel,
 )
 from apd.tasks.engine import TERMINAL_TASK_STATUSES
@@ -213,9 +216,96 @@ def _row_to_snapshot(session: Session, row: TaskModel) -> TaskSnapshot:
         ).scalar_one()
     )
     errors = [ErrorItem.model_validate(item) for item in (row.errors or [])]
+    snap = row.snapshot if isinstance(row.snapshot, dict) else {}
+    company_id: str | None = (
+        str(row.company_id)
+        if row.company_id is not None
+        else (str(snap["company_id"]) if isinstance(snap.get("company_id"), str) else None)
+    )
+    batch_id: str | None = str(snap["batch_id"]) if isinstance(snap.get("batch_id"), str) else None
+    template_id: str | None = (
+        str(snap["template_id"]) if isinstance(snap.get("template_id"), str) else None
+    )
+    resource_id: str | None = (
+        str(snap["resource_id"]) if isinstance(snap.get("resource_id"), str) else None
+    )
+
+    kind = TaskKind(row.kind)
+    if kind == TaskKind.PARSE:
+        parse_doc_id = (
+            str(snap["doc_id"]) if isinstance(snap.get("doc_id"), str) else None
+        )
+        if batch_id is None or parse_doc_id is None:
+            parse_row = session.execute(
+                sa.select(ParseJobModel.doc_id, DocumentModel.batch_id)
+                .join(DocumentModel, DocumentModel.id == ParseJobModel.doc_id)
+                .where(ParseJobModel.task_id == row.id)
+            ).first()
+            if parse_row is not None:
+                if parse_doc_id is None:
+                    parse_doc_id = str(parse_row[0])
+                if batch_id is None:
+                    batch_id = str(parse_row[1])
+        if resource_id is None:
+            resource_id = parse_doc_id or batch_id
+    elif kind == TaskKind.FILL:
+        if batch_id is None or template_id is None:
+            fill_row = session.execute(
+                sa.select(FillTaskModel.batch_id, FillTaskModel.template_id).where(
+                    FillTaskModel.task_id == row.id
+                )
+            ).first()
+            if fill_row is not None:
+                if batch_id is None:
+                    batch_id = str(fill_row[0])
+                if template_id is None:
+                    template_id = str(fill_row[1])
+        if resource_id is None:
+            resource_id = str(row.id)
+    elif kind == TaskKind.TEMPLATE_IMPORT:
+        if template_id is None:
+            tmpl_id = session.execute(
+                sa.select(TemplateImportModel.template_id).where(
+                    TemplateImportModel.task_id == row.id
+                )
+            ).scalar_one_or_none()
+            if tmpl_id is not None:
+                template_id = str(tmpl_id)
+        if resource_id is None:
+            resource_id = template_id
+    elif kind == TaskKind.PARSER_EVAL:
+        dataset_id = (
+            str(snap["dataset_id"]) if isinstance(snap.get("dataset_id"), str) else None
+        )
+        if dataset_id is None:
+            ds_uuid = session.execute(
+                sa.select(ParserEvalRunModel.dataset_id).where(
+                    ParserEvalRunModel.task_id == row.id
+                )
+            ).scalar_one_or_none()
+            if ds_uuid is not None:
+                dataset_id = str(ds_uuid)
+        if resource_id is None:
+            resource_id = dataset_id
+    elif kind == TaskKind.LLM_EVAL:
+        dataset_id = (
+            str(snap["dataset_id"]) if isinstance(snap.get("dataset_id"), str) else None
+        )
+        if dataset_id is None:
+            ds_uuid = session.execute(
+                sa.select(LlmEvalRunModel.dataset_id).where(LlmEvalRunModel.task_id == row.id)
+            ).scalar_one_or_none()
+            if ds_uuid is not None:
+                dataset_id = str(ds_uuid)
+        if resource_id is None:
+            resource_id = dataset_id
+
+    if resource_id is None:
+        resource_id = str(row.id)
+
     return TaskSnapshot(
         task_id=str(row.id),
-        kind=TaskKind(row.kind),
+        kind=kind,
         status=TaskStatus(row.status),
         stage=TaskStage(row.stage),
         completed_units=row.completed_units,
@@ -223,6 +313,11 @@ def _row_to_snapshot(session: Session, row: TaskModel) -> TaskSnapshot:
         revision=row.revision,
         last_event_id=str(max_seq),
         cancel_requested=row.cancel_requested,
+        company_id=company_id,
+        batch_id=batch_id,
+        template_id=template_id,
+        resource_id=resource_id,
+        created_at=row.created_at,
         error_code=ErrorCode(row.error_code) if row.error_code else None,
         errors=errors,
     )
@@ -320,6 +415,30 @@ class TaskQueryService:
         with session_scope(self._container.session_factory) as session:
             # Build coarse SQL authorization filter, then verify per-row for unbound batches.
             perm_values = set(subject.principal.permissions)
+            now = datetime.now(UTC)
+            active_grants = [
+                g
+                for g in subject.actor.grants
+                if g.expires_at is None
+                or (
+                    (
+                        g.expires_at
+                        if g.expires_at.tzinfo is not None
+                        else g.expires_at.replace(tzinfo=UTC)
+                    )
+                    > now
+                )
+            ]
+            has_org_business = any(
+                g.role in {RoleCode.OPERATOR, RoleCode.REVIEWER}
+                and g.company_id is None
+                and not g.batch_ids
+                for g in active_grants
+            )
+            has_org_reviewer = any(
+                g.role == RoleCode.REVIEWER and g.company_id is None and not g.batch_ids
+                for g in active_grants
+            )
             allowed_company_uuids: list[uuid.UUID] = []
             for cid in subject.principal.company_ids:
                 allowed_company_uuids.append(uuid.UUID(cid))
@@ -331,7 +450,14 @@ class TaskQueryService:
                 auth_clauses.append(
                     TaskModel.kind.in_([TaskKind.PARSER_EVAL.value, TaskKind.LLM_EVAL.value])
                 )
-            if allowed_company_uuids:
+            if has_org_business:
+                auth_clauses.append(
+                    sa.and_(
+                        TaskModel.kind.in_([TaskKind.PARSE.value, TaskKind.FILL.value]),
+                        TaskModel.company_id.is_not(None),
+                    )
+                )
+            elif allowed_company_uuids:
                 auth_clauses.append(
                     sa.and_(
                         TaskModel.kind.in_([TaskKind.PARSE.value, TaskKind.FILL.value]),
@@ -340,7 +466,8 @@ class TaskQueryService:
                 )
             has_unbound_access = (
                 RoleCode.OPERATOR in subject.principal.roles
-                or any(bool(g.batch_ids) for g in subject.actor.grants)
+                or has_org_reviewer
+                or any(bool(g.batch_ids) for g in active_grants)
             )
             if has_unbound_access:
                 auth_clauses.append(
