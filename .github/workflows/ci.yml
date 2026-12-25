@@ -99,6 +99,35 @@ jobs:
           print("Distribution archives verified clean:", len(whls), "whl,", len(tgzs), "tar.gz")
           PY
 
+  frontend-ci:
+    name: Frontend Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
   smoke-and-test:
     name: Smoke 166 & Full Test Suite
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -148,7 +177,7 @@ jobs:
           docker compose up -d --build --wait
           docker compose ps
 
-      - name: Verify live API healthz and 58 OpenAPI routes (Wave 2 57-route subset)
+      - name: Verify live API healthz and 75 OpenAPI routes (Wave 2 57-route subset)
         shell: bash
         run: |
           set -euo pipefail
@@ -168,13 +197,13 @@ jobs:
               for m in methods
               if m.upper() in {"GET", "POST", "PUT", "PATCH", "DELETE"}
           }
-          expected_58 = {(r.method, r.path) for r in API_V1_ROUTES}
+          expected_75 = {(r.method, r.path) for r in API_V1_ROUTES}
           expected_57 = {(r.method, r.path) for r in WAVE2_API_ROUTES}
-          assert len(expected_58) == 58 and len(expected_57) == 57
+          assert len(expected_75) == 75 and len(expected_57) == 57
           assert expected_57.issubset(mounted)
-          assert mounted == expected_58
-          assert len(SORT_WHITELISTS) == 18 and len(WAVE2_SORT_WHITELISTS) == 17
-          print("Live API verified: /healthz ok, 58 routes mounted, 57 Wave 2 subset ok")
+          assert mounted == expected_75
+          assert len(SORT_WHITELISTS) == 22 and len(WAVE2_SORT_WHITELISTS) == 17
+          print("Live API verified: /healthz ok, 75 routes mounted, 57 Wave 2 subset ok")
           PY
 
       - name: Run Wave 2 three-store integration tests (zero skipped)
