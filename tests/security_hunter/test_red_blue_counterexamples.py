@@ -108,6 +108,14 @@ def test_missing_storage_secrets_are_rejected(monkeypatch: pytest.MonkeyPatch) -
         StorageSettings()
 
 
+def test_storage_settings_work_without_test_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """生产/compose 环境不传 APD_TEST_DATABASE_URL 时，StorageSettings 必须正常初始化。"""
+    monkeypatch.delenv("APD_TEST_DATABASE_URL", raising=False)
+    settings = StorageSettings()
+    assert settings.test_database_url is None
+    assert settings.database_url.startswith("postgresql")
+
+
 def test_encryption_roundtrips_with_an_explicitly_injected_key() -> None:
     """显式注入密钥后对称加解密仍可正常往返（确保修复未破坏数据通道）。"""
     key = "test-only-encryption-key-not-for-production-0001"
@@ -147,7 +155,13 @@ def test_security_headers_are_applied_to_responses() -> None:
     assert response.headers.get("x-frame-options") == "DENY"
     assert response.headers.get("x-content-type-options") == "nosniff"
     assert response.headers.get("referrer-policy") == "no-referrer"
-    assert "default-src 'self'" in response.headers.get("content-security-policy", "")
+    csp = response.headers.get("content-security-policy", "")
+    assert "default-src 'self'" in csp
+    assert "img-src 'self' data: blob:" in csp
+
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "Dev123456!" not in env_example
+    assert "APD_JWT_SECRET=\n" in env_example or "APD_JWT_SECRET=\r\n" in env_example
 
 
 def test_cors_allowlist_echoes_only_configured_origins() -> None:

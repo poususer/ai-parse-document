@@ -19,7 +19,7 @@ class StorageSettings(BaseSettings):
     )
 
     database_url: str = Field(..., alias="APD_DATABASE_URL")
-    test_database_url: str = Field(..., alias="APD_TEST_DATABASE_URL")
+    test_database_url: str | None = Field(default=None, alias="APD_TEST_DATABASE_URL")
 
     minio_endpoint: str = Field(default="127.0.0.1:19000", alias="APD_MINIO_ENDPOINT")
     minio_access_key: str = Field(..., alias="APD_MINIO_ACCESS_KEY")
