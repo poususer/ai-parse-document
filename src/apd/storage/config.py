@@ -18,18 +18,12 @@ class StorageSettings(BaseSettings):
         populate_by_name=True,
     )
 
-    database_url: str = Field(
-        default="postgresql+psycopg://dev:Dev123456!@127.0.0.1:15432/apd",
-        alias="APD_DATABASE_URL",
-    )
-    test_database_url: str = Field(
-        default="postgresql+psycopg://dev:Dev123456!@127.0.0.1:15432/apd_test",
-        alias="APD_TEST_DATABASE_URL",
-    )
+    database_url: str = Field(..., alias="APD_DATABASE_URL")
+    test_database_url: str = Field(..., alias="APD_TEST_DATABASE_URL")
 
     minio_endpoint: str = Field(default="127.0.0.1:19000", alias="APD_MINIO_ENDPOINT")
-    minio_access_key: str = Field(default="dev", alias="APD_MINIO_ACCESS_KEY")
-    minio_secret_key: str = Field(default="Dev123456!", alias="APD_MINIO_SECRET_KEY")
+    minio_access_key: str = Field(..., alias="APD_MINIO_ACCESS_KEY")
+    minio_secret_key: str = Field(..., alias="APD_MINIO_SECRET_KEY")
     minio_secure: bool = Field(default=False, alias="APD_MINIO_SECURE")
 
     redis_url: str = Field(default="redis://127.0.0.1:16379/0", alias="APD_REDIS_URL")
@@ -40,14 +34,8 @@ class StorageSettings(BaseSettings):
         default="redis://127.0.0.1:16379/2", alias="APD_CELERY_RESULT_BACKEND"
     )
 
-    hmac_key: str = Field(
-        default="dev-only-hmac-key-local-32-bytes",
-        alias="APD_HMAC_KEY",
-    )
-    encryption_key: str = Field(
-        default="dev-only-encryption-key-local-32",
-        alias="APD_ENCRYPTION_KEY",
-    )
+    hmac_key: str = Field(..., min_length=32, alias="APD_HMAC_KEY")
+    encryption_key: str = Field(..., min_length=32, alias="APD_ENCRYPTION_KEY")
 
     heavy_compute_concurrency: int = Field(
         default=1, ge=1, alias="APD_HEAVY_COMPUTE_CONCURRENCY"

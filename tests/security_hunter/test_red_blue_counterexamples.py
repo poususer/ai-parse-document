@@ -17,6 +17,7 @@ from pathlib import Path
 
 import jwt
 import pytest
+from pydantic import ValidationError
 
 from apd.auth.config import AuthSettings
 from apd.auth.tokens import JwtService
@@ -41,7 +42,7 @@ from apd.policy import (
 from apd.runtime.config import RuntimeSettings
 from apd.runtime.model_gateway import _validate_target_url
 from apd.storage.config import StorageSettings
-from apd.storage.crypto import decrypt_bytes, derive_fernet_key, encrypt_bytes
+from apd.storage.crypto import decrypt_bytes, encrypt_bytes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -60,18 +61,26 @@ def _actor(
 
 
 # ---------------------------------------------------------------------------
-# 红队：开源公开前默认密钥 / 默认账号（高危红线）
+# 修复后正向回归：默认密钥/默认口令不再被接受，安全头与跨域白名单生效
 # ---------------------------------------------------------------------------
 
 
-def test_default_jwt_secret_is_hardcoded_public_constant() -> None:
-    """未显式设置 APD_JWT_SECRET 时，签名密钥退化为源码中公开的固定常量。"""
-    assert AuthSettings().jwt_secret == "dev-only-jwt-secret-local-32-bytes"
+def test_missing_jwt_secret_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未注入 APD_JWT_SECRET 时，认证配置必须 fail-fast（不再提供公开默认密钥）。"""
+    monkeypatch.delenv("APD_JWT_SECRET", raising=False)
+    with pytest.raises(ValidationError):
+        AuthSettings()
 
 
-def test_default_jwt_secret_enables_access_token_forgery() -> None:
-    """用公开默认密钥伪造的 Access JWT 会被 JwtService 完整接受。"""
-    settings = AuthSettings()
+def test_weak_jwt_secret_is_rejected() -> None:
+    """长度不足 32 字符的弱密钥必须被拒绝。"""
+    with pytest.raises(ValidationError):
+        AuthSettings(jwt_secret="too-short")
+
+
+def test_jwt_service_accepts_only_an_explicitly_injected_secret() -> None:
+    """显式注入高熵密钥后，签发与校验保持可用（密钥不再来自源码默认值）。"""
+    settings = AuthSettings(jwt_secret="test-only-jwt-secret-not-for-production-0001")
     service = JwtService(settings)
     now = int(datetime.now(UTC).timestamp())
     payload = {
@@ -79,53 +88,83 @@ def test_default_jwt_secret_enables_access_token_forgery() -> None:
         "aud": settings.access_audience,
         "typ": "access",
         "sub": str(uuid.uuid4()),
-        "sid": "attacker-controlled-session",
+        "sid": "test-session",
         "ver": 1,
         "jti": str(uuid.uuid4()),
         "iat": now,
         "exp": now + 3600,
     }
-    forged = jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
-    claims = service.decode_access_token(forged)
+    token = jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+    claims = service.decode_access_token(token)
     assert claims.user_id == payload["sub"]
     assert claims.token_type == "access"
-    assert claims.auth_version == 1
 
 
-def test_default_hmac_and_encryption_keys_are_hardcoded_public_constants() -> None:
-    """未显式设置时，HMAC 与加密密钥同样退化为公开固定常量。"""
-    storage = StorageSettings()
-    assert storage.hmac_key == "dev-only-hmac-key-local-32-bytes"
-    assert storage.encryption_key == "dev-only-encryption-key-local-32"
+def test_missing_storage_secrets_are_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未注入 HMAC / 加密密钥时，存储配置必须 fail-fast（不再提供公开默认密钥）。"""
+    monkeypatch.delenv("APD_HMAC_KEY", raising=False)
+    monkeypatch.delenv("APD_ENCRYPTION_KEY", raising=False)
+    with pytest.raises(ValidationError):
+        StorageSettings()
 
 
-def test_default_encryption_key_allows_symmetric_decryption_of_stored_blobs() -> None:
-    """默认加密密钥可被任何拿到源码者复现，进而解密以该密钥保护的静态密文。"""
-    key = StorageSettings().encryption_key
-    fernet_key = derive_fernet_key(key)
+def test_encryption_roundtrips_with_an_explicitly_injected_key() -> None:
+    """显式注入密钥后对称加解密仍可正常往返（确保修复未破坏数据通道）。"""
+    key = "test-only-encryption-key-not-for-production-0001"
     token = encrypt_bytes(key, b"filename-or-pii-mask-payload")
     assert decrypt_bytes(key, token) == b"filename-or-pii-mask-payload"
-    # 派生出的 Fernet 密钥同样是确定性的：默认密钥 => 固定 Fernet 密钥。
-    assert derive_fernet_key(key) == fernet_key
 
 
-def test_code_defaults_enable_dev_account_seeding_when_compose_supplies_password() -> None:
-    """验证默认账号种子链：development + 默认开启播种 + 公开的固定管理员邮箱。"""
-    assert RuntimeSettings().seed_dev_accounts is True
-    assert AuthSettings().app_env == "development"
-    assert AuthSettings().dev_admin_email == "admin@local.dev"
-    assert AuthSettings().dev_operator_email == "user@local.dev"
+def test_dev_account_seeding_is_disabled_by_default() -> None:
+    """默认不播种账号且无默认口令（本地演示需显式开启并注入独立口令）。"""
+    assert RuntimeSettings().seed_dev_accounts is False
+    assert AuthSettings().dev_default_password is None
 
 
-def test_compose_ships_known_default_credentials_and_weak_secrets() -> None:
-    """docker compose 默认值携带公开固定口令与弱密钥（红队跳板：修复后本用例会失败）。"""
+def test_compose_requires_explicit_secrets_and_credentials() -> None:
+    """docker compose 不再携带公开固定口令/弱密钥，缺失时以 :? 强制失败。"""
     compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
-    # 公开固定默认口令（dev / admin / operator 共用）。
-    assert "APD_DEV_DEFAULT_PASSWORD:-Dev123456!" in compose
-    # 公开固定弱 JWT / HMAC / 加密密钥默认值。
-    assert "APD_JWT_SECRET:-local-dev-jwt-secret-change-me" in compose
-    assert "APD_HMAC_KEY:-local-dev-hmac-key-change-me" in compose
-    assert "APD_ENCRYPTION_KEY:-local-dev-enc-key-change-me" in compose
+    assert "Dev123456!" not in compose
+    assert "APD_DEV_DEFAULT_PASSWORD" not in compose
+    assert "local-dev-jwt-secret-change-me" not in compose
+    assert "local-dev-hmac-key-change-me" not in compose
+    assert "local-dev-enc-key-change-me" not in compose
+    assert "APD_JWT_SECRET: ${APD_JWT_SECRET:?APD_JWT_SECRET is required}" in compose
+    assert "APD_HMAC_KEY: ${APD_HMAC_KEY:?APD_HMAC_KEY is required}" in compose
+    assert "APD_ENCRYPTION_KEY: ${APD_ENCRYPTION_KEY:?APD_ENCRYPTION_KEY is required}" in compose
+    assert "POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}" in compose
+    assert "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}" in compose
+
+
+def test_security_headers_are_applied_to_responses() -> None:
+    """API 统一响应必须携带防点击劫持 / CSP / nosniff 等安全响应头。"""
+    from fastapi.testclient import TestClient
+
+    from apd.runtime.api import app as api_app
+
+    client = TestClient(api_app)
+    response = client.get("/healthz")
+    assert response.headers.get("x-frame-options") == "DENY"
+    assert response.headers.get("x-content-type-options") == "nosniff"
+    assert response.headers.get("referrer-policy") == "no-referrer"
+    assert "default-src 'self'" in response.headers.get("content-security-policy", "")
+
+
+def test_cors_allowlist_echoes_only_configured_origins() -> None:
+    """出站跨域仅在白名单内回显，未列入的 Origin 不获得 CORS 授权。"""
+    from fastapi.testclient import TestClient
+
+    from apd.runtime.api import app as api_app
+
+    api_app.state.allowed_origins = ("http://allowed.example",)
+    try:
+        client = TestClient(api_app)
+        allowed = client.get("/healthz", headers={"Origin": "http://allowed.example"})
+        assert allowed.headers.get("access-control-allow-origin") == "http://allowed.example"
+        denied = client.get("/healthz", headers={"Origin": "http://evil.example"})
+        assert "access-control-allow-origin" not in denied.headers
+    finally:
+        api_app.state.allowed_origins = ()
 
 
 # ---------------------------------------------------------------------------

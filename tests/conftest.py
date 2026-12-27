@@ -59,6 +59,23 @@ DEFAULT_BLANK_TEMPLATE_PATH = (
 )
 
 
+_TEST_SETTINGS_ENV: dict[str, str] = {
+    "APD_JWT_SECRET": "test-only-jwt-secret-not-for-production-0001",
+    "APD_HMAC_KEY": "test-only-hmac-key-not-for-production-0001",
+    "APD_ENCRYPTION_KEY": "test-only-encryption-key-not-for-production-0001",
+    "APD_DATABASE_URL": "postgresql+psycopg://dev:Dev123456!@127.0.0.1:15432/apd",
+    "APD_TEST_DATABASE_URL": "postgresql+psycopg://dev:Dev123456!@127.0.0.1:15432/apd_test",
+    "APD_MINIO_ACCESS_KEY": "dev",
+    "APD_MINIO_SECRET_KEY": "Dev123456!",
+}
+
+
+# Populate test-only settings before any `apd` module builds its Celery apps or
+# settings at import time (e.g. tests/integration/conftest.py importing workers).
+for _key, _value in _TEST_SETTINGS_ENV.items():
+    os.environ.setdefault(_key, _value)
+
+
 def compute_sha256_bytes(data: bytes) -> str:
     """Compute lowercase hexadecimal SHA-256 digest for raw bytes."""
     return hashlib.sha256(data).hexdigest()
