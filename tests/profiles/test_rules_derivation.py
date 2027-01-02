@@ -246,7 +246,7 @@ def test_section10_availability_derivation_never_infers_n_and_isolates_conflicts
     ref_ein, ir_ein = _make_doc(
         doc_id="doc-s10-ein",
         category=DocumentCategory.IRS_CP575_EIN,
-        text="EIN: 41-4056098\n",
+        text="EIN: 85-4193620\n",
     )
     ref_unid, ir_unid = _make_doc(
         doc_id="doc-s10-unid",

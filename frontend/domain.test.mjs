@@ -53,10 +53,10 @@ test("each review category follows the page and field coordinates without changi
 });
 
 test("grouping preserves exact spelling, the source index and every page beyond the first three", () => {
-  const current = { doc_id: "A", page: 1, normalized_value: "BrightCrate", evidence_snippet: "BrightCrate" };
-  const other = { ...current, doc_id: "EIN", normalized_value: "BRIGHTCRATE" };
+  const current = { doc_id: "A", page: 1, normalized_value: "PacificCrest", evidence_snippet: "PacificCrest" };
+  const other = { ...current, doc_id: "EIN", normalized_value: "PACIFICCREST" };
   const matches = [1, 2, 3, 4].map(page => ({ ...current, page }));
-  const field = { conflicts: [{ candidates: [other, ...matches] }], output_value: "BrightCrate",
+  const field = { conflicts: [{ candidates: [other, ...matches] }], output_value: "PacificCrest",
     inputs: [{}], render_status: "VERIFIED", value_source_tier: "DOCUMENT_EXTRACTED" };
   const result = reviewSources(field);
   assert.equal(result.caseOnly, true);
@@ -123,13 +123,13 @@ test("sources deduplicates same block with different snippets, collapses composi
 
 test("buildDocumentLabels derives concise labels with full filenames and handles collisions safely", () => {
   const labels = buildDocumentLabels([
-    { doc_id: "d1", filename: "BrightCrate Global LLC——EIN.pdf" },
-    { doc_id: "d2", filename: "BrightCrate Global LLC——公司章程.pdf" },
-    { doc_id: "d3", filename: "BrightCrate Global LLC——申请通知书.pdf" },
+    { doc_id: "d1", filename: "Pacific Crest Outdoor Gear LLC——EIN.pdf" },
+    { doc_id: "d2", filename: "Pacific Crest Outdoor Gear LLC——公司章程.pdf" },
+    { doc_id: "d3", filename: "Pacific Crest Outdoor Gear LLC——申请通知书.pdf" },
   ]);
-  assert.deepEqual(labels.d1, { label: "EIN", fullName: "BrightCrate Global LLC——EIN.pdf" });
-  assert.deepEqual(labels.d2, { label: "公司章程", fullName: "BrightCrate Global LLC——公司章程.pdf" });
-  assert.deepEqual(labels.d3, { label: "申请通知书", fullName: "BrightCrate Global LLC——申请通知书.pdf" });
+  assert.deepEqual(labels.d1, { label: "EIN", fullName: "Pacific Crest Outdoor Gear LLC——EIN.pdf" });
+  assert.deepEqual(labels.d2, { label: "公司章程", fullName: "Pacific Crest Outdoor Gear LLC——公司章程.pdf" });
+  assert.deepEqual(labels.d3, { label: "申请通知书", fullName: "Pacific Crest Outdoor Gear LLC——申请通知书.pdf" });
 
   // Collision falls back to full stem without extension
   const collided = buildDocumentLabels([
@@ -393,26 +393,26 @@ test("trace anchors stay exact inside viewport and clamp gracefully to viewport 
 });
 
 test("profileEvidence deduplicates same document block to cleanest snippet and preserves distinct conflict values", () => {
-  const noisy = { doc_id: "d1", page: 1, element_id: "p1-e2", evidence_snippet: "Header | Company: BrightCrate LLC" };
-  const clean = { doc_id: "d1", page: 1, element_id: "p1-e2", evidence_snippet: "Company: BrightCrate LLC" };
+  const noisy = { doc_id: "d1", page: 1, element_id: "p1-e2", evidence_snippet: "Header | Company: Pacific Crest LLC" };
+  const clean = { doc_id: "d1", page: 1, element_id: "p1-e2", evidence_snippet: "Company: Pacific Crest LLC" };
   const empty = { doc_id: "d1", page: 1, element_id: "p1-e9", evidence_snippet: "" };
   const deduped = profileEvidence({ conflicts: [], evidence: [empty, noisy, clean] });
   assert.equal(deduped.length, 1);
-  assert.equal(deduped[0].evidence_snippet, "Company: BrightCrate LLC");
+  assert.equal(deduped[0].evidence_snippet, "Company: Pacific Crest LLC");
 
   const conflicted = profileEvidence({
     conflicts: [{
       candidates: [
-        { ...noisy, normalized_value: "BrightCrate LLC" },
-        { ...clean, normalized_value: "BrightCrate LLC" },
-        { doc_id: "d2", page: 2, element_id: "p2-e1", evidence_snippet: "Name: BrightCrate Global LLC", normalized_value: "BrightCrate Global LLC" },
+        { ...noisy, normalized_value: "Pacific Crest LLC" },
+        { ...clean, normalized_value: "Pacific Crest LLC" },
+        { doc_id: "d2", page: 2, element_id: "p2-e1", evidence_snippet: "Name: Pacific Crest Outdoor Gear LLC", normalized_value: "Pacific Crest Outdoor Gear LLC" },
       ],
     }],
     evidence: [clean],
   });
   assert.equal(conflicted.length, 2);
-  assert.equal(conflicted[0].evidence_snippet, "Company: BrightCrate LLC");
-  assert.equal(conflicted[1].normalized_value, "BrightCrate Global LLC");
+  assert.equal(conflicted[0].evidence_snippet, "Company: Pacific Crest LLC");
+  assert.equal(conflicted[1].normalized_value, "Pacific Crest Outdoor Gear LLC");
 
   // Falls back to evidence if conflict candidates lack both snippet and bbox
   const fallback = profileEvidence({

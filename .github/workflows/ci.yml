@@ -167,6 +167,39 @@ jobs:
           fi
           echo "APD_BLANK_PDF=${TARGET_PDF}" >> "${GITHUB_ENV}"
 
+      - name: Generate ephemeral per-run CI secrets (zero hardcoded credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, secrets
+
+          pg_pw = secrets.token_hex(16)
+          minio_pw = secrets.token_hex(16)
+          jwt_secret = secrets.token_hex(24)
+          hmac_key = secrets.token_hex(24)
+          enc_key = secrets.token_hex(24)
+
+          env_vars = {
+              "POSTGRES_USER": "dev",
+              "POSTGRES_PASSWORD": pg_pw,
+              "MINIO_ROOT_USER": "dev",
+              "MINIO_ROOT_PASSWORD": minio_pw,
+              "APD_DATABASE_URL": f"postgresql+psycopg://dev:{pg_pw}@127.0.0.1:15432/apd",
+              "APD_TEST_DATABASE_URL": f"postgresql+psycopg://dev:{pg_pw}@127.0.0.1:15432/apd_test",
+              "APD_MINIO_ACCESS_KEY": "dev",
+              "APD_MINIO_SECRET_KEY": minio_pw,
+              "APD_JWT_SECRET": jwt_secret,
+              "APD_HMAC_KEY": hmac_key,
+              "APD_ENCRYPTION_KEY": enc_key,
+          }
+          for secret_val in (pg_pw, minio_pw, jwt_secret, hmac_key, enc_key):
+              print(f"::add-mask::{secret_val}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              for k, v in env_vars.items():
+                  fh.write(f"{k}={v}\n")
+          PY
+
       - name: Validate Compose, start PostgreSQL/MinIO/Redis, migrate & boot 8 services
         shell: bash
         run: |
@@ -293,15 +326,18 @@ jobs:
           python - <<'PY'
           import json, os, pathlib
           from datetime import date
+          from decimal import Decimal
           from apd.contracts import (
-              AlertLevel, CompanyResolution, EvalDatasetRef, EvalDatasetStatus,
-              EvalRequest, EvalSplit, FillFieldPlan, FillPlan, GateMode, GateStatus,
-              IRRef, ParseRoute, ProvenanceInput, RenderCheck, RenderFieldResult,
-              RenderResult, RenderStatus, ResolutionMethod, SensitivityLevel,
-              TaskContext, TaskKind, ValueSourceTier, EvidenceRef,
+              AlertLevel, CompanyResolution, EvalDatasetKind, EvalRequest, EvalSplit,
+              EvidenceRef, FillFieldPlan, FillPlan, FixedPipelineConfig, GateMode,
+              GateStatus, IRRef, ParseRoute, ParserEvalMode, ProvenanceInput,
+              RenderCheck, RenderFieldResult, RenderResult, RenderStatus,
+              ResolutionMethod, SensitivityLevel, SourceRef, TaskContext, TaskKind,
+              ValueSourceTier,
           )
           from apd.evaluation import (
-              EvalSampleSpec, FrozenEvalDataset, LocalEvaluationService, ParserSampleOutcome,
+              EvalSampleSpec, LocalEvaluationService, ParserSampleOutcome,
+              freeze_eval_dataset,
           )
 
           plan = FillPlan(
@@ -337,25 +373,56 @@ jobs:
               ir_object_id="obj-1", ir_hash="a" * 64, parser_version="local-cpu@1",
               route=ParseRoute.LOCAL, sensitivity_level=SensitivityLevel.SENSITIVE,
           )
-          ds = FrozenEvalDataset(
-              dataset_id="ds-ci", version="1", split=EvalSplit.VALIDATION,
-              sensitivity_level=SensitivityLevel.SENSITIVE, manifest_hash="b" * 64,
-              samples=[EvalSampleSpec(sample_id="s1", doc_id="doc-ci", sensitivity_level=SensitivityLevel.SENSITIVE)],
+          sample = EvalSampleSpec(
+              sample_id="s1",
+              sample_ref="ref-s1",
+              sensitivity_level=SensitivityLevel.NON_SENSITIVE,
+              split=EvalSplit.HOLDOUT,
+              input_ref=SourceRef(
+                  object_id="obj-s1",
+                  version_id="v1",
+                  sha256="c" * 64,
+                  media_type="application/pdf",
+                  sensitivity_level=SensitivityLevel.NON_SENSITIVE,
+              ),
+              gold_fields={"company.legal_name": "SYNTHETIC CI LLC"},
+              sample_hash="1" * 64,
+          )
+          ds = freeze_eval_dataset(
+              dataset_id="ds-ci",
+              dataset_key="ci-bench",
+              version_no=1,
+              kind=EvalDatasetKind.GOLDEN,
+              samples=[sample],
           )
           svc = LocalEvaluationService(
-              datasets={"ds-ci": ds},
-              parser_runner=lambda sample, pv, req: ParserSampleOutcome(sample_id=sample.sample_id, succeeded=True),
+              datasets={ds.dataset_id: ds},
+              parser_runner=lambda s, pv, req: ParserSampleOutcome(
+                  sample_id=s.sample_id,
+                  parser_version=pv,
+                  succeeded=True,
+                  page_timings_ms=[50.0],
+                  cost=Decimal("0.000000"),
+                  predicted_fields=dict(s.gold_fields),
+                  predicted_tiers={k: ValueSourceTier.DOCUMENT_EXTRACTED for k in s.gold_fields},
+                  rendered_ok_fields=set(s.gold_fields.keys()),
+              ),
           )
           quality = svc.verify(plan, render, TaskContext(resolution=CompanyResolution(method=ResolutionMethod.EIN)), [ir_ref])
           eval_report = svc.run(
               EvalRequest(
                   eval_kind=TaskKind.PARSER_EVAL,
-                  dataset=EvalDatasetRef(
-                      dataset_id="ds-ci", version="1", split=EvalSplit.VALIDATION,
-                      sensitivity_level=SensitivityLevel.SENSITIVE,
-                      status=EvalDatasetStatus.FROZEN, manifest_hash="b" * 64,
-                  ),
+                  dataset=ds.to_ref(),
+                  parser_eval_mode=ParserEvalMode.BENCHMARK,
                   parser_versions=["local-cpu@1"],
+                  fixed_pipeline=FixedPipelineConfig(
+                      prompt_version="extract@1",
+                      model_name="synth-model",
+                      model_revision="rev-1",
+                      template_id="tpl-ci",
+                      rule_version="rules@ci",
+                      as_of_date=date(2026, 5, 15),
+                  ),
                   gate_mode=GateMode.REPORT_ONLY,
               )
           )
@@ -366,8 +433,9 @@ jobs:
           q_data = json.loads((out_dir / "task_quality.json").read_text(encoding="utf-8"))
           e_data = json.loads((out_dir / "eval_report.json").read_text(encoding="utf-8"))
           assert q_data["task_trust_score"] == 0.95
-          assert e_data["gate_status"] == GateStatus.REPORT_ONLY.value
-          print("Quality & Eval reports generated cleanly:", q_data["task_trust_score"], e_data["gate_status"])
+          assert e_data["gate_mode"] == GateMode.REPORT_ONLY.value
+          assert e_data["gate_status"] == GateStatus.NOT_APPLICABLE.value
+          print("Quality & Eval reports generated cleanly:", q_data["task_trust_score"], e_data["gate_mode"], e_data["gate_status"])
           PY
 
       - name: Verify controlled blank PDF hash remained immutable

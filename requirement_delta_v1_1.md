@@ -1,7 +1,7 @@
 # 需求变更与真实样例补丁单（Delta RFC v1.1 for GPT Astra）
 
 > **给 GPT Astra 的执行指令（增量补丁模式，禁止推倒重写）**
-> 你已完成 4 份设计文档瘦身定稿与开工波次拆分。本文件为 **v1.1 增量变更单（Delta Spec）**，基于最新确认的业务盲区与 10 份真实客户资料（`BrightCrate Global LLC`）实测结果产出。
+> 你已完成 4 份设计文档瘦身定稿与开工波次拆分。本文件为 **v1.1 增量变更单（Delta Spec）**，基于最新确认的业务盲区与 10 份脱敏示例客户资料（占位示例：`Pacific Crest Outdoor Gear LLC`）实测结果产出。
 > 请**保持现有架构骨架与波次结构不变**，仅针对下方 5 项增量要求，对已定稿的 4 份文档及对应开工波次做**精准局部修订（Patch）**，最后输出一份《v1.1 变更影响与波次调整清单》即可。
 
 ## 变更总览与文档/波次映射
@@ -60,7 +60,7 @@
 
    * API 层需补充“一键套用模板默认基线并重新渲染 PDF”接口（如 `POST /api/v1/fill-tasks/{task_id}/apply-defaults`），由业务员确认后显式触发，并将对应字段标记为 `TEMPLATE_DEFAULT`。
 
-## CR-03：基于 10 份真实客户资料（`BrightCrate Global LLC`）的解析与清洗硬补丁
+## CR-03：基于 10 份脱敏客户资料（占位示例：`Pacific Crest Outdoor Gear LLC`）的解析与清洗硬补丁
 
 以下 6 项均来自真实脱敏样例，必须在文档 1（解析与安全层）**和**文档 2（分类、清洗与质检规则）中落地：
 
@@ -72,24 +72,24 @@
 | `ARTICLES_OF_ORG` | `公司章程.pdf`（电子 PDF） | `PyMuPDF` 直抽文本，提取 File No.、州、成立日、管理结构、Agent | Level 1（最高） | 
 | `SOS_FILING_APPROVAL` | `申请通知书.pdf`（电子 PDF） | `PyMuPDF` 直抽文本，交叉印证公司类型、编号与成立日 | Level 2 | 
 | `PERSONAL_ID_PASSPORT` | `护照.jpg`（实拍反光） | **优先 ICAO 9303 MRZ 机读码校验解码** + CPU OCR 补充 | Level 2（个人最高） | 
-| `ADDRESS_VERIFICATION` | `地址查验.png`（USPS 截图） | CPU OCR，提取标准化地址与 ZIP+4（`90015-2309`） | Level 3 | 
+| `ADDRESS_VERIFICATION` | `地址查验.png`（USPS 截图） | CPU OCR，提取标准化地址与 ZIP+4（示例 `97209-1234`） | Level 3 | 
 | `CLIENT_TEXT_NOTE_PII` | `SSN.txt`（纯文本） | 直读文本，提取 SSN 与**股东个人住址**（禁止混入公司物理地址） | Level 4 | 
 | `CLIENT_TEXT_CONTACT` | `邮箱电话.txt`（纯文本） | **强制过凭据清洗器**，仅提邮箱与电话 | Level 4 | 
 | `PERSONAL_ID_DL_BACK` | `法人驾照背面.jpg`（竖拍+条码） | 自动旋转 + 尝试 PDF417 解码；**禁止抽取背面退回地址（Harrisburg, PA）** | 辅助 | 
-| `VISUAL_EVIDENCE_STREETVIEW` | `地址街景.jpg`（街景图） | **跳过 OCR 与文本抽取**，仅作视觉佐证归档（防相邻门牌 `522` 污染 `524`） | 不抽取 | 
+| `VISUAL_EVIDENCE_STREETVIEW` | `地址街景.jpg`（街景图） | **跳过 OCR 与文本抽取**，仅作视觉佐证归档（防相邻门牌 `1202` 污染 `1200`） | 不抽取 | 
 | `VISUAL_EVIDENCE_SELFIE` | `法人照片.jpg`（自拍照） | **跳过 OCR 与文本抽取**，仅作 KYC 佐证归档 | 不抽取 | 
 
 ### 2. 必须内置的 5 条确定性清洗与质检规则
 
-* **凭据/密码清洗（安全红线）**：`邮箱电话.txt` 实测包含 `ImparatoPouche@gmail.com----ijo9lotpe----`，解析后、入模/入库前必须通过正则中间件自动剥离疑似密码段并记录安全清洗事件，严禁进入档案、PDF 或外部 API。
+* **凭据/密码清洗（安全红线）**：`邮箱电话.txt` 实测包含 `example.contact@example.com----<REDACTED_PASSWORD>----` 类格式，解析后、入模/入库前必须通过正则中间件自动剥离疑似密码段并记录安全清洗事件，严禁进入档案、PDF 或外部 API。
 
-* **护照 MRZ 优先解码（抗反光）**：`护照.jpg` 顶部护照号存在拍照反光，但底部 MRZ（`5020135341USA8509071F230117...`）完整且带校验位，本地解析必须集成轻量 MRZ 解析库优先取数。
+* **护照 MRZ 优先解码（抗反光）**：`护照.jpg` 顶部护照号存在拍照反光，但底部 MRZ（示例格式 `1234567890USA8501011F230117...`）完整且带校验位，本地解析必须集成轻量 MRZ 解析库优先取数。
 
-* **证照有效期红线检查**：`护照.jpg` 有效期为 `17 Jan 2023`（已过期），线上确定性质检必须自动触发 `RED` 合规预警。
+* **证照有效期红线检查**：`护照.jpg` 有效期示例为 `15 Jan 2024`（已过期），线上确定性质检必须自动触发 `RED` 合规预警。
 
-* **单文件日期歧义与原稿错字修正**：`SSN.txt` 同文件存在 `09/07/1985` 与 `DOB: 07/09/1985` 冲突（以护照 MRZ `850907` 裁决为 `1985-09-07` 并报 `YELLOW`）；`公司章程.pdf` 原稿将 `LOS ANGELES` 错拼为 `LOS AGENELS`（结合 EIN 与 USPS 查验自动归一修正）。
+* **单文件日期歧义与原稿错字修正**：`SSN.txt` 同文件存在 `04/09/1988` 与 `DOB: 09/04/1988` 冲突（以护照 MRZ `880409` 类编码裁决为 `1988-04-09` 并报 `YELLOW`）；`公司章程.pdf` 原稿若将城市名错拼（如 `PORTLND`），结合 EIN 与 USPS 查验自动归一修正为 `PORTLAND`。
 
-* **公司物理地址 vs 股东个人住址严格区分**：`524 E 11TH ST, LOS ANGELES, CA 90015` 归属公司地址，`6505 S BLUEBIRD AVE, FREMONT, MI 49412-7600` 归属股东/法人个人住址，严禁混填。
+* **公司物理地址 vs 股东个人住址严格区分**：示例公司地址 `1200 NW FLANDERS ST, PORTLAND, OR 97209` 归属公司地址，示例个人地址 `450 OAKRIDGE LN, EUGENE, OR 97401` 归属股东/法人个人住址，严禁混填。
 
 ## CR-04：线上实时质检 + 离线回归双场景与隐私红线
 

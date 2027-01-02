@@ -73,9 +73,14 @@ def test_redis_encrypted_mask_store_roundtrip_and_expiry_rejection(
     assert restored[0].value == "SYNTHETIC REDIS LOGISTICS LLC"
     assert not store.has_key(bundle.call_id)
 
-    # Expired key in Redis (1s TTL) must be rejected on restoration
+    # Expired key in Redis (1s TTL) must be rejected on restoration.
+    # Share the same clock between PiiMasker and RedisEncryptedMaskStore so
+    # (expires_at - now) is exactly 1.0s and math.ceil(remaining) stays 1s.
     now = datetime.now(UTC)
-    short_masker = PiiMasker(store=RedisEncryptedMaskStore(redis_store._client, now_fn=lambda: now))
+    short_masker = PiiMasker(
+        store=RedisEncryptedMaskStore(redis_store._client, now_fn=lambda: now),
+        now_fn=lambda: now,
+    )
     exp_bundle = short_masker.mask(
         task_id=f"task-exp-{uuid.uuid4().hex[:8]}",
         purpose=ModelPurpose.EXTRACT,

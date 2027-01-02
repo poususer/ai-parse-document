@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from datetime import date
 from pathlib import Path
 
 import pymupdf
 
-REPO_SRC = Path(r"C:\Users\Windows\orca\workspaces\ai-parse-document\frontend-prod\src")
+REPO_SRC = Path(
+    os.environ.get("APD_REPO_SRC", Path(__file__).resolve().parents[3] / "src")
+)
 if str(REPO_SRC) not in sys.path:
     sys.path.insert(0, str(REPO_SRC))
 
@@ -44,7 +47,9 @@ from apd.profiles import (  # noqa: E402
 )
 from apd.templates import LocalTemplateRegistry  # noqa: E402
 
-PACK_DIR = Path(r"C:\agent_project\ai-parse-document-workspace\manual-test-pack")
+PACK_DIR = Path(
+    os.environ.get("APD_MANUAL_TEST_PACK_DIR", Path(__file__).resolve().parents[1])
+)
 TEMPLATE_PDF = PACK_DIR / "01_template" / "Enterprise_KYB_Bond_Application_Blank.pdf"
 DOCS_DIR = PACK_DIR / "02_company_docs"
 RENDER_DIR = PACK_DIR / "_verify_renders"

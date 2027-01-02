@@ -12,12 +12,15 @@ Outputs (outside repository):
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
 
-BASE_DIR = Path(r"C:\agent_project\ai-parse-document-workspace\manual-test-pack")
+BASE_DIR = Path(
+    os.environ.get("APD_MANUAL_TEST_PACK_DIR", Path(__file__).resolve().parents[1])
+)
 TEMPLATE_DIR = BASE_DIR / "01_template"
 DOCS_DIR = BASE_DIR / "02_company_docs"
 

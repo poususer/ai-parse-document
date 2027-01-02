@@ -4,8 +4,15 @@
 !.env.example
 
 # Sensitive real client sample materials (NEVER commit to Git)
-docs/2026092404BrightCrate Global LLC/
+docs/2026092404*
 docs/*填表样例*.pdf
+docs/*client-samples*/
+docs/*real-docs*/
+docs/private/
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Python & tooling
 .venv/

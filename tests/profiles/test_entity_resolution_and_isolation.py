@@ -241,8 +241,8 @@ def test_static_dynamic_isolation_and_address_slot_separation(
         category=DocumentCategory.IRS_CP575_EIN,
         text=(
             "Legal Name: SYNTHETIC HARBOR FREIGHT LLC\n"
-            "EIN: 41-4056098\n"
-            "Physical Address: 524 E 11TH ST, LOS ANGELES, CA 90015\n"
+            "EIN: 85-4193620\n"
+            "Physical Address: 1200 NW FLANDERS ST, PORTLAND, OR 97209\n"
             "Service Requested: Continuous\n"
             "Requested Bond Limit (USD): 50000\n"
             "Effective Date Requested: 2026-12-20\n"
@@ -254,7 +254,7 @@ def test_static_dynamic_isolation_and_address_slot_separation(
     ref_usps, ir_usps = _make_ir_and_ref(
         doc_id="doc-usps",
         category=DocumentCategory.ADDRESS_VERIFICATION,
-        text="524 E 11TH ST\nLOS ANGELES, CA 90015-2309",
+        text="1200 NW FLANDERS ST\nPORTLAND, OR 97209-1234",
         media_type="image/png",
     )
     ref_articles, ir_articles = _make_ir_and_ref(
@@ -274,7 +274,7 @@ def test_static_dynamic_isolation_and_address_slot_separation(
         text=(
             "Shareholder: Synthetic Holder A\n"
             "DOB: 1985-09-07\n"
-            "Residential Address: 6505 S BLUEBIRD AVE, FREMONT, MI 49412-7600\n"
+            "Residential Address: 450 OAKRIDGE LN, EUGENE, OR 97401-1000\n"
         ),
         media_type="text/plain",
         page_kind=PageKind.LOGICAL,
@@ -345,18 +345,18 @@ def test_static_dynamic_isolation_and_address_slot_separation(
         assert not c.field_path.startswith(DYNAMIC_FIELD_PREFIXES)
 
     # Strict slot separation: company physical vs registered vs shareholder residential
-    assert field_map["address.physical.street"].normalized_value == "524 E 11TH ST"
-    assert field_map["address.physical.city"].normalized_value == "LOS ANGELES"
-    assert field_map["address.physical.state"].normalized_value == "CA"
-    assert field_map["address.physical.zip"].normalized_value == "90015-2309"
+    assert field_map["address.physical.street"].normalized_value == "1200 NW FLANDERS ST"
+    assert field_map["address.physical.city"].normalized_value == "PORTLAND"
+    assert field_map["address.physical.state"].normalized_value == "OR"
+    assert field_map["address.physical.zip"].normalized_value == "97209-1234"
 
     assert field_map["address.registered.street"].normalized_value == "300 AGENT WAY"
     assert field_map["address.registered.city"].normalized_value == "SACRAMENTO"
 
-    assert field_map["people.person_1.residential.street"].normalized_value == "6505 S BLUEBIRD AVE"
-    assert field_map["people.person_1.residential.city"].normalized_value == "FREMONT"
-    assert field_map["people.person_1.residential.state"].normalized_value == "MI"
-    assert field_map["people.person_1.residential.zip"].normalized_value == "49412-7600"
+    assert field_map["people.person_1.residential.street"].normalized_value == "450 OAKRIDGE LN"
+    assert field_map["people.person_1.residential.city"].normalized_value == "EUGENE"
+    assert field_map["people.person_1.residential.state"].normalized_value == "OR"
+    assert field_map["people.person_1.residential.zip"].normalized_value == "97401-1000"
 
     # DL Back return address must never leak into any address slot
     for path, fld in field_map.items():

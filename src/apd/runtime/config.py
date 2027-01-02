@@ -74,7 +74,7 @@ class RuntimeSettings(BaseSettings):
         alias="APD_ENSURE_BUCKETS_ON_STARTUP",
     )
     seed_dev_accounts: bool = Field(
-        default=True,
+        default=False,
         alias="APD_SEED_DEV_ACCOUNTS",
     )
     allow_external_judge: bool = Field(

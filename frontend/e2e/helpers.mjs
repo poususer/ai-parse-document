@@ -14,28 +14,38 @@ export const OPERATOR_EMAIL = process.env.APD_DEV_OPERATOR_EMAIL || "user@local.
 export const DEFAULT_PASSWORD = process.env.APD_DEV_DEFAULT_PASSWORD || "Dev123456!";
 
 export function resolveSamplePaths() {
-  const templatePdf = path.join(
-    REPO_ROOT,
-    "docs",
-    "Customs_Bond_Client_Application_Fillable空白表格.pdf",
-  );
+  const templatePdf =
+    process.env.APD_TEMPLATE_PDF ||
+    path.join(
+      REPO_ROOT,
+      "docs",
+      "Customs_Bond_Client_Application_Fillable空白表格.pdf",
+    );
   assert.ok(fs.existsSync(templatePdf), `Missing template PDF: ${templatePdf}`);
 
   const candidateDirs = [
     process.env.APD_SAMPLE_DIR,
-    path.join(REPO_ROOT, "docs", "2026092404BrightCrate Global LLC"),
-    "C:\\agent_project\\ai-parse-document\\docs\\2026092404BrightCrate Global LLC",
+    path.join(REPO_ROOT, "docs", "manual-test-pack", "02_company_docs"),
   ].filter(Boolean);
 
   const sampleDir = candidateDirs.find((dir) => fs.existsSync(dir));
   assert.ok(
     sampleDir,
-    `Missing BrightCrate sample directory in: ${candidateDirs.join(", ")}`,
+    `Missing sample directory in: ${candidateDirs.join(", ")}`,
   );
 
-  const einPdf = path.join(sampleDir, "BrightCrate Global LLC——EIN.pdf");
-  const articlesPdf = path.join(sampleDir, "BrightCrate Global LLC——公司章程.pdf");
-  const noticePdf = path.join(sampleDir, "BrightCrate Global LLC——申请通知书.pdf");
+  const einPdf = path.join(
+    sampleDir,
+    process.env.APD_SAMPLE_EIN_PDF || "01_IRS_CP575A_EIN_Confirmation.pdf",
+  );
+  const articlesPdf = path.join(
+    sampleDir,
+    process.env.APD_SAMPLE_ARTICLES_PDF || "02_Oregon_Articles_of_Organization.pdf",
+  );
+  const noticePdf = path.join(
+    sampleDir,
+    process.env.APD_SAMPLE_NOTICE_PDF || "03_Oregon_Certificate_of_Good_Standing.pdf",
+  );
   for (const file of [einPdf, articlesPdf, noticePdf]) {
     assert.ok(fs.existsSync(file), `Missing sample PDF: ${file}`);
   }
@@ -227,9 +237,9 @@ export function createTempGoldAndPdfFiles(dir) {
     JSON.stringify(
       {
         fields: {
-          "company.legal_name": "BRIGHTCRATE GLOBAL LLC",
-          "company.ein": "42-5226576",
-          "company.registration_state": "CA",
+          "company.legal_name": "PACIFIC CREST OUTDOOR GEAR LLC",
+          "company.ein": "85-4193620",
+          "company.registration_state": "OR",
         },
         expected_nulls: [],
         allowed_evidence: {},
@@ -257,7 +267,7 @@ export function createTempGoldAndPdfFiles(dir) {
   );
   fs.writeFileSync(
     cleanCopyPath,
-    "Legal Name: BRIGHTCRATE GLOBAL LLC\nEIN: [REDACTED_EIN]\nState: CA\nCity: LOS ANGELES\n",
+    "Legal Name: PACIFIC CREST OUTDOOR GEAR LLC\nEIN: [REDACTED_EIN]\nState: OR\nCity: PORTLAND\n",
     "utf8",
   );
   fs.writeFileSync(
