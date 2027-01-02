@@ -167,6 +167,39 @@ jobs:
           fi
           echo "APD_BLANK_PDF=${TARGET_PDF}" >> "${GITHUB_ENV}"
 
+      - name: Generate ephemeral per-run CI secrets (zero hardcoded credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, secrets
+
+          pg_pw = secrets.token_hex(16)
+          minio_pw = secrets.token_hex(16)
+          jwt_secret = secrets.token_hex(24)
+          hmac_key = secrets.token_hex(24)
+          enc_key = secrets.token_hex(24)
+
+          env_vars = {
+              "POSTGRES_USER": "dev",
+              "POSTGRES_PASSWORD": pg_pw,
+              "MINIO_ROOT_USER": "dev",
+              "MINIO_ROOT_PASSWORD": minio_pw,
+              "APD_DATABASE_URL": f"postgresql+psycopg://dev:{pg_pw}@127.0.0.1:15432/apd",
+              "APD_TEST_DATABASE_URL": f"postgresql+psycopg://dev:{pg_pw}@127.0.0.1:15432/apd_test",
+              "APD_MINIO_ACCESS_KEY": "dev",
+              "APD_MINIO_SECRET_KEY": minio_pw,
+              "APD_JWT_SECRET": jwt_secret,
+              "APD_HMAC_KEY": hmac_key,
+              "APD_ENCRYPTION_KEY": enc_key,
+          }
+          for secret_val in (pg_pw, minio_pw, jwt_secret, hmac_key, enc_key):
+              print(f"::add-mask::{secret_val}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              for k, v in env_vars.items():
+                  fh.write(f"{k}={v}\n")
+          PY
+
       - name: Validate Compose, start PostgreSQL/MinIO/Redis, migrate & boot 8 services
         shell: bash
         run: |
