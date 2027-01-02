@@ -19,10 +19,7 @@ class AuthSettings(BaseSettings):
     )
 
     app_env: str = Field(default="development", alias="APD_ENV")
-    jwt_secret: str = Field(
-        default="dev-only-jwt-secret-local-32-bytes",
-        alias="APD_JWT_SECRET",
-    )
+    jwt_secret: str = Field(..., min_length=32, alias="APD_JWT_SECRET")
     jwt_issuer: str = Field(default="apd-auth", alias="APD_JWT_ISSUER")
     access_audience: str = Field(default="apd:api", alias="APD_JWT_ACCESS_AUD")
     refresh_audience: str = Field(default="apd:auth:refresh", alias="APD_JWT_REFRESH_AUD")
@@ -36,7 +33,7 @@ class AuthSettings(BaseSettings):
     csrf_header_name: str = "X-CSRF-Token"
     cookie_path: str = "/api/v1/auth"
     cookie_secure: bool = Field(default=True, alias="APD_COOKIE_SECURE")
-    allowed_origins: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = Field(default=(), alias="APD_ALLOWED_ORIGINS")
 
     idempotency_ttl_hours: int = Field(default=24, ge=24)
     login_rate_limit_per_minute: int = Field(default=30, ge=1)

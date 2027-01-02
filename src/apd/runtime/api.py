@@ -10,7 +10,7 @@ from typing import Annotated, cast
 
 import sqlalchemy as sa
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from apd.auth import (
     AuthenticatedSubject,
@@ -104,6 +104,24 @@ def _get_runtime_container(request: Request) -> RuntimeContainer:
     return container
 
 
+_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+}
+
+
 def _get_ingest_actor(
     subject: Annotated[AuthenticatedSubject, Depends(get_current_subject)],
 ) -> ActorPrincipal:
@@ -134,6 +152,7 @@ def create_api_app(
         app_instance.state.shadow_eval_service = active.shadow_eval_service
         app_instance.state.quality_gate_service = active.quality_gate_service
         app_instance.state.feedback_service = active.feedback_service
+        app_instance.state.allowed_origins = active.auth_settings.allowed_origins
 
         if bootstrap_on_startup:
             active.bootstrap()
@@ -163,6 +182,43 @@ def create_api_app(
         lifespan=lifespan,
     )
 
+    @app.middleware("http")
+    async def apply_security_headers(request: Request, call_next) -> Response:
+        response = await call_next(request)
+        for name, value in _SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        forwarded_proto = request.headers.get("x-forwarded-proto", "")
+        scheme = (forwarded_proto or request.url.scheme).lower()
+        if scheme == "https":
+            response.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            )
+        return response
+
+    @app.middleware("http")
+    async def apply_cors_whitelist(request: Request, call_next) -> Response:
+        allowed_origins: tuple[str, ...] = getattr(
+            request.app.state, "allowed_origins", ()
+        )
+        origin = request.headers.get("origin")
+        if not origin or origin not in allowed_origins:
+            return await call_next(request)
+        if request.method == "OPTIONS":
+            response = Response(status_code=204)
+            response.headers["Access-Control-Allow-Methods"] = (
+                "GET, POST, PATCH, PUT, DELETE, OPTIONS"
+            )
+            request_headers = request.headers.get("access-control-request-headers")
+            response.headers["Access-Control-Allow-Headers"] = request_headers or "*"
+            response.headers["Access-Control-Max-Age"] = "600"
+        else:
+            response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
+        return response
+
     if container is not None:
         app.state.runtime_container = container
         app.state.auth_container = container.auth_container
@@ -172,6 +228,7 @@ def create_api_app(
         app.state.shadow_eval_service = container.shadow_eval_service
         app.state.quality_gate_service = container.quality_gate_service
         app.state.feedback_service = container.feedback_service
+        app.state.allowed_origins = container.auth_settings.allowed_origins
 
     register_exception_handlers(app)
 
