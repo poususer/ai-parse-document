@@ -1,4 +1,4 @@
-"""Main API FastAPI application mounting all 65 Wave 2/3 `/api/v1` routes & timers."""
+"""Main API FastAPI application mounting all 75 Wave 2/3 `/api/v1` routes & timers."""
 
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ def create_api_app(
     enable_timers: bool | None = None,
     bootstrap_on_startup: bool = True,
 ) -> FastAPI:
-    """Create the FastAPI application mounting all 65 Wave 2/3 `/api/v1` routes."""
+    """Create the FastAPI application mounting all 75 Wave 2/3 `/api/v1` routes."""
 
     @contextlib.asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
@@ -203,7 +203,7 @@ def create_api_app(
     def _filling_service(request: Request) -> FillingService:
         return _get_runtime_container(request).filling_service
 
-    # Mount all 65 Wave 2/3 `/api/v1` routes
+    # Mount all 75 Wave 2/3 `/api/v1` routes
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(
         create_ingest_router(
