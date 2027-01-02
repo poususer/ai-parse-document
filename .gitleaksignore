@@ -1,0 +1,27 @@
+# Exact fingerprints for verified non-secret synthetic historical test fixtures.
+# Audited 2027-01-02: all 19 hits map to 4 synthetic test-fixture lines (3 unique hashes):
+#   - tests/auth/test_auth_rbac_audit_idempotency.py:42  (test JWT placeholder, fixed in f2322e3)
+#   - tests/tasks/test_tasks_engine_outbox_and_sse.py:84 (test JWT placeholder, fixed in f2322e3)
+#   - tests/evaluation/test_eval_api_and_runners.py:325  (eval test JWT placeholder, fixed in f2322e3)
+#   - tests/parsing/test_parsing_unit.py:530             (synthetic redaction test string)
+# Do NOT add broad path/rule ignores here.
+
+2d1673e66f71fab5d597ea4e414c9d1dbade5828:tests/auth/test_auth_rbac_audit_idempotency.py:generic-api-key:42
+6e70b2e56cc83a82e318c54c7dc2fff51a2a76f0:tests/auth/test_auth_rbac_audit_idempotency.py:generic-api-key:42
+8819ca9e4cff35f46d255bb9a76f24a91e7d75c0:tests/auth/test_auth_rbac_audit_idempotency.py:generic-api-key:42
+88d81b500568540bdecf8f05159bc2a2561175cb:tests/auth/test_auth_rbac_audit_idempotency.py:generic-api-key:42
+eb22cc8e159fc8bdbbcef5de238ae975b124ffce:tests/auth/test_auth_rbac_audit_idempotency.py:generic-api-key:42
+8819ca9e4cff35f46d255bb9a76f24a91e7d75c0:tests/evaluation/test_eval_api_and_runners.py:generic-api-key:325
+88d81b500568540bdecf8f05159bc2a2561175cb:tests/evaluation/test_eval_api_and_runners.py:generic-api-key:325
+f42f557489e43d884fe52b53a2a75eea4262f3ed:tests/evaluation/test_eval_api_and_runners.py:generic-api-key:325
+2ff231dac36b90bf64973520707b9b9bb7d6896b:tests/parsing/test_parsing_unit.py:generic-api-key:530
+4ef8ba18a492dd55b175d46a2dda153cfcdd359a:tests/parsing/test_parsing_unit.py:generic-api-key:530
+5bd5617ba725cb577fb741b15711ab1fde54966f:tests/parsing/test_parsing_unit.py:generic-api-key:530
+82ee37955832d67fd65df2320646770127807ddc:tests/parsing/test_parsing_unit.py:generic-api-key:530
+895afca12d65fcf8e15e185fbecf61723d5d8331:tests/parsing/test_parsing_unit.py:generic-api-key:530
+a9b0a88222d67526f491d4d1743c23b82b94e569:tests/parsing/test_parsing_unit.py:generic-api-key:530
+2d1673e66f71fab5d597ea4e414c9d1dbade5828:tests/tasks/test_tasks_engine_outbox_and_sse.py:generic-api-key:84
+6e70b2e56cc83a82e318c54c7dc2fff51a2a76f0:tests/tasks/test_tasks_engine_outbox_and_sse.py:generic-api-key:84
+8819ca9e4cff35f46d255bb9a76f24a91e7d75c0:tests/tasks/test_tasks_engine_outbox_and_sse.py:generic-api-key:84
+88d81b500568540bdecf8f05159bc2a2561175cb:tests/tasks/test_tasks_engine_outbox_and_sse.py:generic-api-key:84
+eb22cc8e159fc8bdbbcef5de238ae975b124ffce:tests/tasks/test_tasks_engine_outbox_and_sse.py:generic-api-key:84

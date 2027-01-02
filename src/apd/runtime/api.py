@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Annotated, cast
 
@@ -183,7 +183,9 @@ def create_api_app(
     )
 
     @app.middleware("http")
-    async def apply_security_headers(request: Request, call_next) -> Response:
+    async def apply_security_headers(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
         response = await call_next(request)
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
@@ -197,7 +199,9 @@ def create_api_app(
         return response
 
     @app.middleware("http")
-    async def apply_cors_whitelist(request: Request, call_next) -> Response:
+    async def apply_cors_whitelist(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
         allowed_origins: tuple[str, ...] = getattr(
             request.app.state, "allowed_origins", ()
         )
