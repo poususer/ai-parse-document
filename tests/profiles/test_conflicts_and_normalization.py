@@ -191,7 +191,7 @@ def test_city_typo_normalized_only_when_ein_and_address_verification_agree(
         text=(
             "Legal Name: SYNTHETIC TYPO CORP LLC\n"
             "State: CA\n"
-            "Principal Address: 524 E 11TH ST, EXAMPLEVLLE, CA 90015\n"
+            "Principal Address: 1200 NW FLANDERS ST, EXAMPLEVLLE, OR 97209\n"
         ),
     )
     ref_ein, ir_ein = _make_ir(
@@ -200,13 +200,13 @@ def test_city_typo_normalized_only_when_ein_and_address_verification_agree(
         text=(
             "Legal Name: SYNTHETIC TYPO CORP LLC\n"
             "EIN: 11-2233445\n"
-            "Address: 524 E 11TH ST, EXAMPLEVILLE, CA 90015\n"
+            "Address: 1200 NW FLANDERS ST, EXAMPLEVILLE, OR 97209\n"
         ),
     )
     ref_usps, ir_usps = _make_ir(
         doc_id="doc-usps-ok",
         category=DocumentCategory.ADDRESS_VERIFICATION,
-        text="524 E 11TH ST, EXAMPLEVILLE, CA 90015-2309",
+        text="1200 NW FLANDERS ST, EXAMPLEVILLE, OR 97209-1234",
     )
     for r, i in ((ref_art, ir_art), (ref_ein, ir_ein), (ref_usps, ir_usps)):
         store.register(r, i)

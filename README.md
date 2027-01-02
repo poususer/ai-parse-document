@@ -95,8 +95,12 @@ flowchart TB
 ### 方式一：本地开发一键联调
 
 ```bash
-# 1. 准备环境变量（默认绑定 127.0.0.1，含本地开发占位配置）
+# 1. 准备环境变量并填入必填密钥/口令（默认绑定 127.0.0.1，防未配置口令启动）
 cp .env.example .env
+# 在 .env 中填入：POSTGRES_PASSWORD、MINIO_ROOT_USER/PASSWORD、APD_DATABASE_URL、
+# APD_MINIO_ACCESS_KEY/SECRET_KEY，以及 >=32 字符的 APD_JWT_SECRET / APD_HMAC_KEY / APD_ENCRYPTION_KEY；
+# 注意 APD_ALLOWED_ORIGINS 须写成 JSON 数组（如 ["http://127.0.0.1:8000"]）；
+# 若仅本地开发体验种子账号，另设 APD_SEED_DEV_ACCOUNTS=true 并填写 APD_DEV_DEFAULT_PASSWORD。
 
 # 2. 启动基础三存储（PG:15432 / Redis:16379 / MinIO:19000）并执行 36 表迁移
 docker compose up -d --wait postgres minio redis
@@ -118,7 +122,7 @@ celery -A apd.runtime.worker_online:celery_app worker --queues=online --concurre
 celery -A apd.runtime.worker_eval:celery_app worker --queues=eval --concurrency=1 --prefetch-multiplier=1
 ```
 
-打开 `http://127.0.0.1:8000` 即可使用本地开发种子账号体验（详见 `.env.example` 中的 `APD_DEV_ADMIN_EMAIL` / `APD_DEV_OPERATOR_EMAIL` 与 `APD_DEV_DEFAULT_PASSWORD`，仅限本地 dev/test 环境）。随后按 [手工点通指引](./docs/manual-test-pack/README_手工点通指引.md) 上传 `docs/manual-test-pack/` 中的文件即可完成全流程验收。
+打开 `http://127.0.0.1:8000` 即可登录体验（本地开发在 `.env` 显式开启 `APD_SEED_DEV_ACCOUNTS=true` 并设置 `APD_DEV_DEFAULT_PASSWORD` 后会自动初始化 `.env.example` 中列出的开发演示账号；生产环境务必保持 `false`）。随后按 [手工点通指引](./docs/manual-test-pack/README_手工点通指引.md) 上传 `docs/manual-test-pack/` 中的文件即可完成全流程验收。
 
 ### 方式二：Docker Compose 全栈启动（8 服务）
 
