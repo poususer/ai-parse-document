@@ -55,8 +55,8 @@ It verifies:
 
 All automated drives use Playwright (`frontend/e2e/`) with semantic locators (`getByRole`, `getByLabel`, `getByText`, `dialog[aria-label]`) against real sample PDFs:
 
-- Blank fillable template: `docs/Customs_Bond_Client_Application_Fillable空白表格.pdf`
-- BrightCrate sample PDFs: `docs/2026092404BrightCrate Global LLC/*.pdf` (or `APD_SAMPLE_DIR` / `C:\agent_project\ai-parse-document\docs\2026092404BrightCrate Global LLC` read-only fallback).
+- Blank fillable template: `docs/Customs_Bond_Client_Application_Fillable空白表格.pdf` (or `APD_TEMPLATE_PDF` / `docs/manual-test-pack/01_template/Enterprise_KYB_Bond_Application_Blank.pdf`)
+- Synthetic sample PDFs: `docs/manual-test-pack/02_company_docs/*.pdf` (or override via `APD_SAMPLE_DIR` read-only directory).
 
 Run all 4 end-to-end user journeys:
 

@@ -1,8 +1,8 @@
 param(
   [int]$Port = 18080,
   [string]$DbName = "apd_verify",
-  [string]$EnvFile = "C:\agent_project\ai-parse-document\.env",
-  [string]$VenvPython = "C:\agent_project\ai-parse-document\.venv\Scripts\python.exe",
+  [string]$EnvFile = "",
+  [string]$VenvPython = "",
   [string]$StateFile = (Join-Path $env:TEMP "apd-verify-stack.json"),
   [switch]$BuildFrontend,
   [switch]$ResetDb
@@ -10,6 +10,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..\..")).Path
+if (-not $EnvFile) {
+  $EnvFile = if ($env:APD_ENV_FILE) { $env:APD_ENV_FILE } else { Join-Path $RepoRoot ".env" }
+}
+if (-not $VenvPython) {
+  $VenvPython = if ($env:APD_VENV_PYTHON) { $env:APD_VENV_PYTHON } else { Join-Path $RepoRoot ".venv\Scripts\python.exe" }
+}
 
 if (Test-Path $StateFile) {
   throw "Existing stack state found at $StateFile. Run stop-stack.ps1 before starting another instance."

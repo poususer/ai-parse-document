@@ -1,12 +1,18 @@
 param(
   [int]$Port = 18080,
   [string]$StateFile = (Join-Path $env:TEMP "apd-verify-stack.json"),
-  [string]$VenvPython = "C:\agent_project\ai-parse-document\.venv\Scripts\python.exe",
-  [string]$EnvFile = "C:\agent_project\ai-parse-document\.env"
+  [string]$VenvPython = "",
+  [string]$EnvFile = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..\..")).Path
+if (-not $VenvPython) {
+  $VenvPython = if ($env:APD_VENV_PYTHON) { $env:APD_VENV_PYTHON } else { Join-Path $RepoRoot ".venv\Scripts\python.exe" }
+}
+if (-not $EnvFile) {
+  $EnvFile = if ($env:APD_ENV_FILE) { $env:APD_ENV_FILE } else { Join-Path $RepoRoot ".env" }
+}
 
 if (-not (Test-Path $StateFile)) {
   Write-Error "No active verification stack state file at $StateFile"

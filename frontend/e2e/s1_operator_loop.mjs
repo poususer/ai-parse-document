@@ -48,8 +48,10 @@ async function checkReviewQueue(obs) {
   const company = reading.getByText("完整法律公司名称", { exact: true });
   await company.waitFor();
   assert.doesNotMatch(await reading.innerText(), /异文|级依据/);
-  assert.equal(await reading.getByText("BrightCrate Global LLC", { exact: true }).count(), 1);
-  assert.equal(await reading.getByText("BRIGHTCRATE GLOBAL LLC", { exact: true }).count(), 1);
+  const expectedTitle = process.env.APD_SAMPLE_COMPANY_TITLE || "Pacific Crest Outdoor Gear LLC";
+  const expectedUpper = process.env.APD_SAMPLE_COMPANY_UPPER || "PACIFIC CREST OUTDOOR GEAR LLC";
+  assert.equal(await reading.getByText(expectedTitle, { exact: true }).count(), 1);
+  assert.equal(await reading.getByText(expectedUpper, { exact: true }).count(), 1);
   await page.locator(".desk .paper img").first().waitFor();
   await reading.getByText("不同之处在于大小写，请对照原件核实。").waitFor();
   await obs.capture("02a-review-differences");
@@ -113,7 +115,7 @@ export async function runScenario1(browser, artifactsDir) {
   const obs = await createObservedPage(browser, artifactsDir, "s1-operator-loop");
   const { page } = obs;
   const suffix = Date.now().toString().slice(-6);
-  const companyName = `BrightCrate Global ${suffix} LLC`;
+  const companyName = `Pacific Crest ${suffix} LLC`;
 
   try {
     await ensureTemplatePublished(page, templatePdf);
@@ -125,7 +127,7 @@ export async function runScenario1(browser, artifactsDir) {
     const companyDialog = page.getByRole("dialog", { name: "新建公司" });
     await companyDialog.waitFor({ state: "visible", timeout: 10000 });
     await companyDialog.getByLabel("公司名称").fill(companyName);
-    await companyDialog.getByLabel("业务编号").fill(`BC-${suffix}`);
+    await companyDialog.getByLabel("业务编号").fill(`PC-${suffix}`);
     await companyDialog.getByRole("button", { name: "创建公司" }).click();
     await companyDialog.waitFor({ state: "hidden", timeout: 10000 });
 
@@ -214,7 +216,7 @@ export async function runScenario1(browser, artifactsDir) {
             if (await adoptBtn.count()) {
               await adoptBtn.first().click();
             } else {
-              await editInput.fill("BRIGHTCRATE GLOBAL LLC");
+              await editInput.fill(process.env.APD_SAMPLE_COMPANY_UPPER || "PACIFIC CREST OUTDOOR GEAR LLC");
             }
             await corrDialog.getByLabel("处理理由").fill("核对原件确认该异常字段取值");
             await corrDialog.getByRole("button", { name: "保存为新版档案" }).click();
@@ -265,11 +267,13 @@ export async function runScenario1(browser, artifactsDir) {
     const isSigner = Boolean(targetLabel && targetLabel.includes("授权签字人"));
     await chooseDropdown(suppDialog, "原件", isSigner ? "EIN" : "公司章程");
     await suppDialog.getByLabel("证据页码").fill("1");
-    await suppDialog.getByLabel("原文摘录").fill(isSigner ? "KELLY ELIZABETH JONES" : "JONES KELLY ELIZABETH");
+    const signerSnippet = process.env.APD_SAMPLE_SIGNER || "Marcus Hayes";
+    const signerAlt = process.env.APD_SAMPLE_SIGNER_ALT || "MARCUS HAYES";
+    await suppDialog.getByLabel("原文摘录").fill(isSigner ? signerSnippet : signerAlt);
     const valInput = (await suppDialog.getByLabel("补录值").count())
       ? suppDialog.getByLabel("补录值")
       : suppDialog.getByLabel("修正为");
-    await valInput.fill(isSigner ? "KELLY ELIZABETH JONES" : "JONES KELLY ELIZABETH");
+    await valInput.fill(isSigner ? signerSnippet : signerAlt);
     await suppDialog.getByLabel("处理理由").fill("从IRS EIN通知书补录授权签字人信息");
     await obs.capture("03-workbench-supplement-form");
 

@@ -7,7 +7,7 @@ This directory is the maintained source for verifying user-facing behavior of **
 - Launch the isolated stack at `http://127.0.0.1:18080` via `.agents/skills/verify-apd/scripts/start-stack.ps1 -BuildFrontend -ResetDb`.
 - Run `.agents/skills/verify-apd/scripts/doctor.ps1` and require HTTP `200` on `/healthz`, running `online` and `eval` workers, and seeded `admin@local.dev` / `user@local.dev` accounts.
 - Never drive Docker's shared `apd` port `18100` or stale Docker workers; always drive the local `18080` instance started for the verification run.
-- Keep `docs/Customs_Bond_Client_Application_Fillable空白表格.pdf` and `C:\agent_project\ai-parse-document\docs\2026092404BrightCrate Global LLC\*.pdf` read-only.
+- Keep `docs/Customs_Bond_Client_Application_Fillable空白表格.pdf`, `docs/manual-test-pack/`, and any external `APD_SAMPLE_DIR` PDFs read-only.
 
 ## Driving conventions
 
